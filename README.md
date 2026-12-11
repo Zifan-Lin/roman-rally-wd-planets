@@ -17,8 +17,8 @@ deliberately weak starting solution. Your job is to write a better one.
 
 | Notebook | What you do |
 |---|---|
-| [`01_planet_hunt.ipynb`](01_planet_hunt.ipynb) | Measure how precise Roman's light curves are, see a planet larger than its star, then write your own planet search. Challenge 1: one night of real stars from the Large Magellanic Cloud. Challenge 2: a full survey season of a white dwarf in the bulge. |
-| [`02_colours_and_motion.ipynb`](02_colours_and_motion.ipynb) | Pick out white dwarfs by colour and motion. Challenge 1: calibrate Roman against Hubble's standard stars. Challenge 2: measure how fast three nearby white dwarfs move across the sky. |
+| [`01_planet_hunt.ipynb`](01_planet_hunt.ipynb) | Measure how precise Roman's light curves are, see a planet larger than its star, then write your own planet search. **Challenge 1:** one night of real stars from the Large Magellanic Cloud. **Challenge 2:** a full survey season of a white dwarf in the bulge. |
+| [`02_colours_and_motion.ipynb`](02_colours_and_motion.ipynb) | Pick out white dwarfs by colour and motion. **Challenge 1:** calibrate Roman against Hubble's standard stars. **Challenge 2:** measure how fast three nearby white dwarfs move across the sky. |
 | [`03_raw_images_to_light_curve.ipynb`](03_raw_images_to_light_curve.ipynb) | Turn 216 raw Roman images of a real white dwarf into a light curve, and find out how a few bad pixels can fake a planet. Your light curve can then be searched in Notebook 1. |
 
 The notebooks are independent; start with any of them. Notebook 1 is the main planet hunt.
@@ -77,8 +77,8 @@ them. Looking at them spoils the fun.
 ## Credits
 
 - **Roman data:** NASA's Nancy Grace Roman Space Telescope, from the Barbara A. Mikulski
-  Archive for Space Telescopes (MAST). Light curves and cut-outs were made with WDHunt, a
-  planet-search pipeline under development by Zifan Lin.
+  Archive for Space Telescopes ([MAST](https://archive.stsci.edu/)). Light curves and
+  cut-outs were made with a planet-search pipeline under development by Zifan Lin.
 - **Large Magellanic Cloud image:** NASA, STScI, Caltech/IPAC; Image Processing: Alyssa
   Pagan (STScI), Joseph DePasquale (STScI), Robert Hurt (Caltech/IPAC), Dario Fadda
   (STScI), Maxime Rizzo (NASA-GSFC), Rachel Akeson (Caltech/IPAC), Andrea Bellini (STScI).
@@ -91,9 +91,9 @@ them. Looking at them spoils the fun.
   Funding for the DPAC has been provided by national institutions, in particular the
   institutions participating in the Gaia Multilateral Agreement.
 - **Roman filter throughputs:** Pandeia, the exposure-time calculator of STScI.
-- **White dwarf properties:** the Montreal White Dwarf Database.
-- **Bulge white dwarf settings:** Lin & Daylan (2026), arXiv:2609.09481.
-- **WD 1856+534 b:** Vanderburg et al. (2020), Nature.
+- **White dwarf properties:** the [Montreal White Dwarf Database](https://www.montrealwhitedwarfdatabase.org/).
+- **Bulge white dwarf settings:** [Lin & Daylan (2026), arXiv:2609.09481](https://arxiv.org/abs/2609.09481).
+- **WD 1856+534 b:** [Vanderburg et al. (2020), Nature](https://scixplorer.org/abs/2020Natur.585..363V/abstract).
 
 ## Licence
 
