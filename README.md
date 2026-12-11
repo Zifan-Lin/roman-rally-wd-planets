@@ -18,7 +18,7 @@ deliberately weak starting solution. Your job is to write a better one.
 | Notebook | What you do |
 |---|---|
 | [`01_planet_hunt.ipynb`](01_planet_hunt.ipynb) | Measure how precise Roman's light curves are, see a planet larger than its star, then write your own planet search. **Challenge 1:** one night of real stars from the Large Magellanic Cloud. **Challenge 2:** a full survey season of a white dwarf in the bulge. |
-| [`02_colours_and_motion.ipynb`](02_colours_and_motion.ipynb) | Pick out white dwarfs by colour and motion. **Challenge 1:** calibrate Roman against Hubble's standard stars. **Challenge 2:** measure how fast three nearby white dwarfs move across the sky. |
+| [`02_colors_and_motion.ipynb`](02_colors_and_motion.ipynb) | Pick out white dwarfs by color and motion. **Challenge 1:** calibrate Roman against Hubble's standard stars. **Challenge 2:** measure how fast three nearby white dwarfs move across the sky. |
 | [`03_raw_images_to_light_curve.ipynb`](03_raw_images_to_light_curve.ipynb) | Turn 216 raw Roman images of a real white dwarf into a light curve, and find out how a few bad pixels can fake a planet. Your light curve can then be searched in Notebook 1. |
 
 The notebooks are independent; start with any of them. Notebook 1 is the main planet hunt.
@@ -52,8 +52,9 @@ Keep the `rally_data` folder next to the notebooks: they read their data from it
 ## How the challenges work
 
 Each challenge has a function for you to rewrite, for example a planet search that takes
-`(time, flux)` and returns `(score, time of the best dip)`. Keep its inputs and outputs the
-same, rerun the scoring cell, and compare your score with the starting one. The notebooks
+`(time, flux)` and returns `(score, time of the best dip)`, or adds the orbital period for full
+credit. Keep its inputs and outputs the same, rerun the scoring cell, and compare your grade with
+the starting one. The notebooks
 suggest ideas, but any approach is welcome.
 
 The answer files (`rally_data/*answers.csv`) are there because the scoring cells need
@@ -64,25 +65,25 @@ them. Looking at them spoils the fun.
 | Files | Contents |
 |---|---|
 | `lmc_light_curves.npz`, `lmc_stars.csv` | Light curves of 1,800 stars in the Large Magellanic Cloud: 315 Roman exposures of 66 seconds in the F146 filter, 29–30 November 2026 |
-| `lmc_challenge/`, `lmc_challenge_answers.csv` | 40 more such light curves, 20 with planets added on purpose |
+| `lmc_challenge/`, `lmc_challenge_answers.csv` | 60 more such light curves, 40 with planets added on purpose |
 | `noise_forecast.csv` | The pre-launch forecast of Roman's precision |
-| `white_dwarf_light_curve.csv`, `white_dwarf_stamps.npz`, `white_dwarf_field.fits` | A white dwarf with a helium atmosphere (Gaia DR4 4657977695738959104) observed 216 times on 17 November 2026: its light curve, cut-out images with quality flags, and the surrounding field |
-| `season_challenge.npz`, `season_noise_only.npz`, `season_answers.csv` | Simulated season-long light curves of a bulge white dwarf (8,390 exposures, one every 12.1 minutes), 10 with planets |
+| `white_dwarf_light_curve.csv`, `white_dwarf_stamps.npz`, `white_dwarf_field.fits` | A white dwarf with a helium atmosphere (Gaia DR4 4657977695738959104) observed 216 times on 17 November 2026: its light curve, cutout images with quality flags, and the surrounding field |
+| `season_challenge.npz`, `season_noise_only.npz`, `season_answers.csv` | Simulated season-long light curves of bulge white dwarfs (8,390 exposures, one every 12.1 minutes), 20 of 30 with planets |
 | `hubble_spectra/` | Hubble CALSPEC spectra of four standard white dwarfs |
 | `roman_standards.csv` | Roman's measurements of those four stars, October 2026 |
 | `roman_filters.csv` | Throughput of Roman's eight imaging filters |
-| `moving_white_dwarfs/` | Roman cut-outs (F062, F106, F158) of three white dwarfs in the bulge fields, with their Gaia positions and motions |
+| `moving_white_dwarfs/` | Roman cutouts (F062, F106, F158) of three white dwarfs in the bulge fields, with their Gaia positions and motions |
 | `images/` | The pictures shown in the notebooks |
 
 ## Credits
 
 - **Roman data:** NASA's Nancy Grace Roman Space Telescope, from the Barbara A. Mikulski
   Archive for Space Telescopes ([MAST](https://archive.stsci.edu/)). Light curves and
-  cut-outs were made with a planet-search pipeline under development by Zifan Lin.
+  cutouts were made with a planet-search pipeline under development by Zifan Lin.
 - **Large Magellanic Cloud image:** NASA, STScI, Caltech/IPAC; Image Processing: Alyssa
   Pagan (STScI), Joseph DePasquale (STScI), Robert Hurt (Caltech/IPAC), Dario Fadda
   (STScI), Maxime Rizzo (NASA-GSFC), Rachel Akeson (Caltech/IPAC), Andrea Bellini (STScI).
-- **Other pictures** (`crowding.png`, `galactic_centre_white_dwarf.png`,
+- **Other pictures** (`crowding.png`, `galactic_center_white_dwarf.png`,
   `lmc_white_dwarf.png`): made from Roman images for this project.
 - **Hubble standard stars:** the CALSPEC database of Hubble flux standards (STScI).
 - **Gaia:** this work has made use of data from the European Space Agency (ESA) mission
@@ -95,9 +96,9 @@ them. Looking at them spoils the fun.
 - **Bulge white dwarf settings:** [Lin & Daylan (2026), arXiv:2609.09481](https://arxiv.org/abs/2609.09481).
 - **WD 1856+534 b:** [Vanderburg et al. (2020), Nature](https://scixplorer.org/abs/2020Natur.585..363V/abstract).
 
-## Licence
+## License
 
-The code in the notebooks is released under the MIT licence (see [LICENSE](LICENSE)). The
+The code in the notebooks is released under the MIT license (see [LICENSE](LICENSE)). The
 data come from public archives and remain credited to their sources above. The NASA image
 is used under NASA's media guidelines.
 

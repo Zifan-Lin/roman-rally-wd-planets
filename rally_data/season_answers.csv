@@ -1,21 +1,31 @@
-curve,planet,planet_radius_earth,period_days,t0_mjd,impact
-season_01,True,0.399,1.44776,61501.09162,0.021
-season_02,False,,,,
-season_03,True,0.243,0.65304,61500.52141,0.61
-season_04,True,0.174,1.01317,61500.22194,0.416
-season_05,False,,,,
-season_06,False,,,,
-season_07,True,0.531,0.24503,61500.01494,0.132
-season_08,False,,,,
-season_09,False,,,,
-season_10,True,0.267,2.56535,61500.69802,0.896
-season_11,False,,,,
-season_12,False,,,,
-season_13,True,0.48,0.93179,61500.60967,0.348
-season_14,False,,,,
-season_15,True,0.296,0.51999,61500.09624,0.129
-season_16,True,0.286,2.90557,61502.47973,0.596
-season_17,True,0.297,1.48015,61501.23175,0.151
-season_18,False,,,,
-season_19,True,0.414,1.42202,61500.01794,0.51
-season_20,False,,,,
+curve,setting,planet,planet_radius_earth,period_days,t0_mjd,impact
+season_01,top 10%,False,,,,
+season_02,typical,True,1.573,1.57922,61500.37063,0.661
+season_03,top 10%,True,1.139,1.94993,61501.68902,0.211
+season_04,top 10%,True,0.244,0.37507,61500.20876,0.647
+season_05,top 10%,True,9.943,0.56685,61500.20425,0.863
+season_06,typical,True,0.604,0.58688,61500.08653,0.494
+season_07,top 10%,True,1.634,2.95237,61502.82688,0.601
+season_08,top 10%,False,,,,
+season_09,top 10%,False,,,,
+season_10,top 10%,True,10.321,1.48657,61500.29541,0.449
+season_11,top 10%,False,,,,
+season_12,typical,True,3.937,2.07483,61500.76402,0.825
+season_13,top 10%,True,1.915,0.55493,61500.06144,0.361
+season_14,typical,True,7.796,1.02852,61500.28237,0.174
+season_15,typical,True,1.22,0.34708,61500.02118,0.248
+season_16,typical,False,,,,
+season_17,typical,False,,,,
+season_18,top 10%,True,1.05,0.46925,61500.21789,0.013
+season_19,typical,True,5.322,0.74123,61500.18598,0.792
+season_20,typical,True,3.854,0.81421,61500.25716,0.167
+season_21,top 10%,False,,,,
+season_22,typical,False,,,,
+season_23,typical,True,10.722,0.79083,61500.73346,0.471
+season_24,top 10%,True,0.397,0.42328,61500.15274,0.782
+season_25,typical,False,,,,
+season_26,typical,True,0.234,1.43881,61500.51861,0.452
+season_27,typical,True,2.533,1.40936,61500.40017,0.016
+season_28,top 10%,True,0.692,2.96201,61500.65995,0.836
+season_29,typical,False,,,,
+season_30,top 10%,True,1.934,2.10776,61500.14329,0.861

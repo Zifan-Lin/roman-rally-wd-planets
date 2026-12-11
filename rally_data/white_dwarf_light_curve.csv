@@ -1,6 +1,6 @@
 # Spectroscopic DB white dwarf, Gaia DR4 4657977695738959104
 # time is mid-exposure Modified Julian Date in UTC
-# flux normalised to its median
+# flux normalized to its median
 # errors scaled to the measured scatter
 # 13 exposures with flagged pixels over the star removed
 time,flux,flux_err
