@@ -1,0 +1,104 @@
+# Hunting planets around white dwarfs with Roman
+
+![Roman's view of the Large Magellanic Cloud](rally_data/images/roman_lmc_nasa.jpg)
+
+*Roman's image of the Large Magellanic Cloud (NASA, 7 December 2026). Credits below.*
+
+A white dwarf is what remains of a star like the Sun: a core about the size of the Earth.
+A planet passing in front of one can hide most or all of its light, but only for a few
+minutes. The Nancy Grace Roman Space Telescope's survey of the Galactic bulge will watch
+thousands of white dwarfs for these dips.
+
+These three notebooks were made for the Roman Rally (December 2026). They use real Roman
+data from the telescope's first months. Each one gives you a scoring machine and a
+deliberately weak starting solution. Your job is to write a better one.
+
+## The notebooks
+
+| Notebook | What you do |
+|---|---|
+| [`01_planet_hunt.ipynb`](01_planet_hunt.ipynb) | Measure how precise Roman's light curves are, see a planet larger than its star, then write your own planet search. Challenge 1: one night of real stars from the Large Magellanic Cloud. Challenge 2: a full survey season of a white dwarf in the bulge. |
+| [`02_colours_and_motion.ipynb`](02_colours_and_motion.ipynb) | Pick out white dwarfs by colour and motion. Challenge 1: calibrate Roman against Hubble's standard stars. Challenge 2: measure how fast three nearby white dwarfs move across the sky. |
+| [`03_raw_images_to_light_curve.ipynb`](03_raw_images_to_light_curve.ipynb) | Turn 216 raw Roman images of a real white dwarf into a light curve, and find out how a few bad pixels can fake a planet. Your light curve can then be searched in Notebook 1. |
+
+The notebooks are independent; start with any of them. Notebook 1 is the main planet hunt.
+
+## Getting started
+
+You need Python 3 with numpy, pandas, matplotlib and astropy. The notebooks have been
+tested with Python 3.11 and 3.12.
+
+**On your own computer**
+
+```bash
+git clone https://github.com/Zifan-Lin/roman-rally-wd-planets.git
+cd roman-rally-wd-planets
+pip install -r requirements.txt
+jupyter lab
+```
+
+If you use conda, `conda install numpy pandas matplotlib astropy jupyterlab` works too.
+
+**On the Roman Research Nexus**
+
+Log in, open a terminal, and run the `git clone` line above. Then open the notebooks from
+the file browser. If a package is missing, run `pip install -r requirements.txt` in the
+terminal. Notebook 3 has one extra cell
+that reads a full Roman exposure straight from the public archive; it runs only on the
+Nexus. Elsewhere, skip it.
+
+Keep the `rally_data` folder next to the notebooks: they read their data from it.
+
+## How the challenges work
+
+Each challenge has a function for you to rewrite, for example a planet search that takes
+`(time, flux)` and returns `(score, time of the best dip)`. Keep its inputs and outputs the
+same, rerun the scoring cell, and compare your score with the starting one. The notebooks
+suggest ideas, but any approach is welcome.
+
+The answer files (`rally_data/*answers.csv`) are there because the scoring cells need
+them. Looking at them spoils the fun.
+
+## What is in `rally_data`
+
+| Files | Contents |
+|---|---|
+| `lmc_light_curves.npz`, `lmc_stars.csv` | Light curves of 1,800 stars in the Large Magellanic Cloud: 315 Roman exposures of 66 seconds in the F146 filter, 29–30 November 2026 |
+| `lmc_challenge/`, `lmc_challenge_answers.csv` | 40 more such light curves, 20 with planets added on purpose |
+| `noise_forecast.csv` | The pre-launch forecast of Roman's precision |
+| `white_dwarf_light_curve.csv`, `white_dwarf_stamps.npz`, `white_dwarf_field.fits` | A white dwarf with a helium atmosphere (Gaia DR4 4657977695738959104) observed 216 times on 17 November 2026: its light curve, cut-out images with quality flags, and the surrounding field |
+| `season_challenge.npz`, `season_noise_only.npz`, `season_answers.csv` | Simulated season-long light curves of a bulge white dwarf (8,390 exposures, one every 12.1 minutes), 10 with planets |
+| `hubble_spectra/` | Hubble CALSPEC spectra of four standard white dwarfs |
+| `roman_standards.csv` | Roman's measurements of those four stars, October 2026 |
+| `roman_filters.csv` | Throughput of Roman's eight imaging filters |
+| `moving_white_dwarfs/` | Roman cut-outs (F062, F106, F158) of three white dwarfs in the bulge fields, with their Gaia positions and motions |
+| `images/` | The pictures shown in the notebooks |
+
+## Credits
+
+- **Roman data:** NASA's Nancy Grace Roman Space Telescope, from the Barbara A. Mikulski
+  Archive for Space Telescopes (MAST). Light curves and cut-outs were made with WDHunt, a
+  planet-search pipeline under development by Zifan Lin.
+- **Large Magellanic Cloud image:** NASA, STScI, Caltech/IPAC; Image Processing: Alyssa
+  Pagan (STScI), Joseph DePasquale (STScI), Robert Hurt (Caltech/IPAC), Dario Fadda
+  (STScI), Maxime Rizzo (NASA-GSFC), Rachel Akeson (Caltech/IPAC), Andrea Bellini (STScI).
+- **Other pictures** (`crowding.png`, `galactic_centre_white_dwarf.png`,
+  `lmc_white_dwarf.png`): made from Roman images for this project.
+- **Hubble standard stars:** the CALSPEC database of Hubble flux standards (STScI).
+- **Gaia:** this work has made use of data from the European Space Agency (ESA) mission
+  Gaia (https://www.cosmos.esa.int/gaia), processed by the Gaia Data Processing and
+  Analysis Consortium (DPAC, https://www.cosmos.esa.int/web/gaia/dpac/consortium).
+  Funding for the DPAC has been provided by national institutions, in particular the
+  institutions participating in the Gaia Multilateral Agreement.
+- **Roman filter throughputs:** Pandeia, the exposure-time calculator of STScI.
+- **White dwarf properties:** the Montreal White Dwarf Database.
+- **Bulge white dwarf settings:** Lin & Daylan (2026), arXiv:2609.09481.
+- **WD 1856+534 b:** Vanderburg et al. (2020), Nature.
+
+## Licence
+
+The code in the notebooks is released under the MIT licence (see [LICENSE](LICENSE)). The
+data come from public archives and remain credited to their sources above. The NASA image
+is used under NASA's media guidelines.
+
+Questions: open an issue on this repository, or ask Zifan Lin at the Rally.
