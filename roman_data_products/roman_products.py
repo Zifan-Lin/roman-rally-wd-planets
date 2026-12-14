@@ -758,11 +758,14 @@ def build_psf(stamps, lc, pos, oversampling=2):
     cutouts = []
     for i in range(0, len(stamps["sci"]), 2):
         sky = sky_level(stamps["sci"][i][~bad[i]])
-        image = np.where(bad[i], np.nan, stamps["sci"][i] - sky)
+        image = np.where(bad[i], 0.0, stamps["sci"][i] - sky)
         found = extract_stars(
             NDData(image), Table({"x": pos[i, use, 0], "y": pos[i, use, 1]}), size=15
         )
-        cutouts += [c for c in found.all_stars if np.isfinite(c.data).all()]
+        for c in found.all_stars:  # keep only star images without a bad pixel
+            x0, y0 = c.origin
+            if not bad[i][y0 : y0 + c.shape[0], x0 : x0 + c.shape[1]].any():
+                cutouts.append(c)
     builder = EPSFBuilder(
         oversampling=oversampling, smoothing_kernel=None, maxiters=15, progress_bar=False
     )
