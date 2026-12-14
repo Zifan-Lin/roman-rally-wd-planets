@@ -6,7 +6,9 @@ detector WFI13, around a bright DB white dwarf). It then compares light curves o
 nearby stars and of the white dwarf made from Roman's exposure catalogs, from our own aperture
 photometry and from our own PSF photometry (with our empirical PSF and with the PSF model of
 Roman's pipeline), and asks why none reaches the noise the error arrays
-predict. It is written for readers new to Roman data, and it is a work in progress.
+predict. Finally it tests every method on three control stars of known behaviour: a constant
+star, a δ Scuti star and an eclipsing binary. It is written for readers new to Roman data, and
+it is a work in progress.
 
 ## Running it
 
@@ -24,6 +26,9 @@ calls.
 | 4: read the 216 exposure catalogs | about 5 minutes | seconds (`cache/catalog_rows.parquet`, 25 MB) |
 | 5: cut a 40″ box from the 216 calibrated images | about 15 minutes; resumes if interrupted | seconds (`cache/stamps.npz`, about 350 MB) |
 | 5-8: photometry, PSF, comparisons | a few minutes, plus a 67 MB download of Roman's PSF model (5.3) | a few minutes (`cache/roman_wfi_epsf_0420.asdf`) |
+| 9: read the 216 catalogs again, near the three control targets | a few minutes | seconds (`cache/control_rows.parquet`, under 1 MB) |
+| 9: cut 61 × 61 px boxes around two control stars from the 216 calibrated images | about 10-15 minutes; resumes if interrupted | seconds (`cache/control_stamps.npz`, 19 MB) |
+| 9: control-star photometry and figures | about a minute | same |
 
 Figures are saved in `figures/`. Both `cache/` and `figures/` stay out of git. Delete a file in
 `cache/` to read it again from the archive.

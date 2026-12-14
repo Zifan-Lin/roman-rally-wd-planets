@@ -25,13 +25,22 @@ from astropy.nddata import NDData
 from astropy.stats import sigma_clipped_stats
 from astropy.table import QTable, Table
 from astropy.time import Time
+from astropy.timeseries import LombScargle
 from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
 from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
 from photutils.background import LocalBackground, MMMBackground
-from photutils.psf import EPSFBuilder, EPSFStars, ImagePSF, PSFPhotometry, extract_stars
+from photutils.psf import (
+    EPSFBuilder,
+    EPSFStars,
+    ImagePSF,
+    PSFPhotometry,
+    SourceGrouper,
+    extract_stars,
+)
 from roman_datamodels.dqflags import pixel as PIXEL_FLAGS
 from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates, maximum_filter
+from scipy.optimize import curve_fit
 from scipy.signal import find_peaks
 
 ROOT = "stpubdata/roman/public"
@@ -184,15 +193,17 @@ def bad_aperture_chance(dq, radius=3):
     return float(binary_dilation((dq & DO_NOT_USE) > 0, np.hypot(xx, yy) <= radius).mean())
 
 
-def psf_photometry(epsf, fit_size):
+def psf_photometry(epsf, fit_size, grouper=None):
     """photutils PSF photometry with the sky from the 12-20 px ring. photutils 3 renamed
-    `localbkg_estimator` to `local_bkg_estimator`; use whichever this version has."""
+    `localbkg_estimator` to `local_bkg_estimator`; use whichever this version has. A `grouper`
+    fits sources closer than its separation together, as one model."""
     params = inspect.signature(PSFPhotometry).parameters
     key = "local_bkg_estimator" if "local_bkg_estimator" in params else "localbkg_estimator"
     return PSFPhotometry(
         epsf,
         fit_shape=(fit_size, fit_size),
         aperture_radius=3,
+        grouper=grouper,
         **{key: LocalBackground(*BACKGROUND, bkg_estimator=MMMBackground())},
     )
 
@@ -957,10 +968,10 @@ def build_psf(stamps, lc, pos, oversampling=2):
     return epsf
 
 
-def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5):
+def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5, grouper=None):
     """Fit the PSF to every star in every exposure: flux and position free, bad pixels skipped."""
     bad = bad_pixels(stamps) if bad is None else bad
-    phot = psf_photometry(epsf, fit_size)
+    phot = psf_photometry(epsf, fit_size, grouper)
     n, s = pos.shape[:2]
     out = np.full((n, s, 2), np.nan)
     for i in range(n):
@@ -978,7 +989,7 @@ def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5):
 CRDS = "https://roman-crds.stsci.edu/unchecked_get/references/roman/"
 
 
-def roman_psf(fs, stamps, pos, half=12):
+def roman_psf(fs, stamps, pos, half=12, verbose=True):
     """The PSF model Roman's pipeline used for the catalog PSF fluxes of these images.
 
     Its name is in the L2 file (meta.ref_file.epsf); the file is public on Roman's calibration
@@ -1005,6 +1016,10 @@ def roman_psf(fs, stamps, pos, half=12):
     k = int(np.argmin(np.hypot(grid_x - x_det, grid_y - y_det)))
     spectral = 1 if len(types) > 1 else 0  # romancal's default: G2V when there are several
     same = all(np.array_equal(cube[0, 0, k], cube[0, j, k]) for j in range(len(types)))
+    c, h = cube.shape[-1] // 2, half * over
+    model = ImagePSF(cube[0, spectral, k, c - h : c + h + 1, c - h : c + h + 1], oversampling=over)
+    if not verbose:
+        return model
     print(f"{name}: {about}.")
     print(
         f"Detector {instrument['detector']}, filter {instrument['optical_element']}; "
@@ -1025,8 +1040,7 @@ def roman_psf(fs, stamps, pos, half=12):
         f"px away. Using focus {focus[0]} and spectral type {types[spectral]}, the pipeline's "
         "default" + (" (all three spectral types hold the same image)." if same else ".")
     )
-    c, h = cube.shape[-1] // 2, half * over
-    return ImagePSF(cube[0, spectral, k, c - h : c + h + 1, c - h : c + h + 1], oversampling=over)
+    return model
 
 
 def psf_on_grid(model, step=0.5, half=7.5):
@@ -1977,3 +1991,458 @@ def without_neighbours(rows, lc, stamps, pos, epsf, radius=4.0, within=25):
     for name, f in (("as measured", before), ("neighbours subtracted", after)):
         print(f"   {name:22s} scatter {100 * robust_scatter(f / np.median(f)):.2f} %")
     return before, after
+
+
+# ---------------------------------------------------------------- 9. three control targets
+# Catalog values are copied from the catalogs named in `source`. `roman` lists the sources to
+# follow, at their PSF positions in Roman's exposure-109 catalog; `pixel` is the same position on
+# WFI13 in exposure 109. Predicted times are UTC on 17 November 2026. They come from refitting
+# OGLE's own I-band photometry at the catalog period; ± is the 1σ uncertainty of that prediction.
+# (OGLE's catalog epochs give times 14-16 min earlier.)
+CONTROLS = {
+    "constant": dict(
+        label="constant star",
+        name="Gaia DR3 4657977691403654784",
+        source="Gaia DR3; in no OGLE variable-star catalog",
+        ra=80.551887,  # Gaia DR3, epoch 2016.0
+        dec=-69.768543,
+        f146=18.61,
+        pixel=(2198, 2293),
+        roman=[(80.551902, -69.768541)],
+    ),
+    "pulsator": dict(
+        label="δ Scuti star",
+        name="OGLE-LMC-DSCT-01402",
+        source="Soszyński et al. 2023, Acta Astron. 73, 105",
+        ra=80.509375,  # 05:22:02.25 -69:46:54.2
+        dec=-69.781722,
+        I=19.731,
+        period_h=0.06659573 * 24,  # 1.5983 h
+        amp_I=0.134,  # mag, maximum - minimum
+        f146=20.50,
+        pixel=(1732, 1828),
+        roman=[(80.509385, -69.781753)],
+        event="predicted maximum",
+        events=("17:19", "18:55", "20:31", "22:07"),
+        event_err_min=11,
+    ),
+    "binary": dict(
+        label="eclipsing binary",
+        name="OGLE-LMC-ECL-48664",
+        source="Glowacki et al. 2024, Acta Astron. 74, 241",
+        ra=80.649500,  # 05:22:35.88 -69:47:35.1
+        dec=-69.793083,
+        I=19.508,
+        period_h=0.4316846 * 24,  # 10.3604 h
+        depth_I=(0.148, 0.092),  # mag, primary and secondary eclipse
+        f146=20.94,
+        pixel=(1472, 3453),
+        # Roman splits OGLE's star in two, 8 px (0.9″) apart: the eclipsing star (F146 20.94,
+        # 0.37″ from OGLE's position) and a companion (F146 20.63) that stays flat.
+        roman=[(80.649265, -69.793145), (80.649920, -69.793042)],
+        event="predicted secondary eclipse",
+        events=("19:06",),
+        event_err_min=4,
+    ),
+}
+CONTROL_COLUMNS = [
+    "x_psf",
+    "y_psf",
+    "ra_psf",
+    "dec_psf",
+    "psf_flux",
+    "psf_flux_err",
+    "aper04_flux",
+    "aper04_flux_err",
+    "image_flags",
+    "psf_flags",
+]
+CONTROL_NEAR = 30  # px: catalog sources kept around each control target
+CONTROL_HALF = 30  # px: the new stamps are 61 × 61 pixels
+NEW_STAMPS = ("pulsator", "binary")  # the constant star is inside the white dwarf's stamps
+
+
+def _one_control_catalog(fs, n):
+    path = SERIES.format(level="L4", n=n) + "_cat.parquet"
+    with fs.open(path, "rb", block_size=4 * 1024**2) as handle:
+        pf = pq.ParquetFile(handle)
+        meta = pf.schema_arrow.metadata
+        cat = pf.read(columns=CONTROL_COLUMNS).to_pandas()
+    keep = np.zeros(len(cat), bool)
+    for t in CONTROLS.values():
+        ra, dec = t["roman"][0]
+        d = np.hypot((cat.ra_psf - ra) * np.cos(np.radians(dec)), cat.dec_psf - dec) * 3600
+        keep |= (d < CONTROL_NEAR * PIXEL).values
+    keep = cat[keep].copy()
+    keep["stem"] = Path(path).name.removesuffix("_cat.parquet")
+    keep["start_time"] = meta[b"roman.meta.exposure.start_time"].decode()
+    keep["end_time"] = meta[b"roman.meta.exposure.end_time"].decode()
+    return keep
+
+
+def read_control_catalogs(fs, n_exposures=N_SERIES, cache=CACHE / "control_rows.parquet"):
+    """Read the 216 exposure catalogs again, keeping only the columns needed and only sources
+    within 30 px (3.3″) of the three control targets."""
+    if Path(cache).exists():
+        rows = pd.read_parquet(cache)
+        if rows.stem.nunique() >= n_exposures:
+            print(f"Using {cache}: {rows.stem.nunique()} exposures.")
+            return rows[rows.stem.isin(sorted(rows.stem.unique())[:n_exposures])]
+    with ThreadPoolExecutor(8) as pool:
+        rows = pd.concat(
+            list(pool.map(lambda n: _one_control_catalog(fs, n), range(1, n_exposures + 1))),
+            ignore_index=True,
+        )
+    rows.to_parquet(cache)
+    print(
+        f"Read {n_exposures} catalogs; kept {len(rows):,} rows near the control targets; saved "
+        f"to {cache}."
+    )
+    return rows
+
+
+def _filled(values):
+    """Fill missing values by interpolating between neighbouring exposures."""
+    i = np.arange(len(values))
+    ok = np.isfinite(values)
+    return np.interp(i, i[ok], values[ok])
+
+
+def control_light_curves(crows, lc):
+    """Each control source's catalog measurements, exposure by exposure (matched within 0.1″),
+    on the same exposures as `lc`. Also the UTC time of each mid-exposure in hours."""
+    stems = lc["stems"]
+    cols = ["psf_flux", "psf_flux_err", "aper04_flux", "aper04_flux_err", "x_psf", "y_psf"]
+    out = {"utc": (np.asarray(lc["mjd"]) % 1) * 24, "stems": stems}
+    for key, t in CONTROLS.items():
+        target = SkyCoord(*np.array(t["roman"]).T, unit="deg")
+        c = {k: np.full((len(stems), len(t["roman"])), np.nan) for k in cols}
+        for i, stem in enumerate(stems):
+            rows = crows[crows.stem == stem].dropna(subset=["ra_psf", "dec_psf"])
+            idx, sep, _ = target.match_to_catalog_sky(
+                SkyCoord(rows.ra_psf.values, rows.dec_psf.values, unit="deg")
+            )
+            ok = sep.arcsec < 0.1
+            for k in cols:
+                c[k][i, ok] = rows[k].values[idx[ok]].astype(float)
+        out[key] = c
+        found = 100 * np.isfinite(c["psf_flux"]).mean(axis=0)
+        print(
+            f"{t['label']:17s} {t['name']:29s} found in "
+            + " and ".join(f"{f:.0f} %" for f in found)
+            + f" of the {len(stems)} catalogs"
+            + (" (eclipsing star and companion)." if len(found) > 1 else ".")
+        )
+    return out
+
+
+def _control_stamp(fs, n, centres, part):
+    """Cut a 61 × 61 box around each target from one calibrated image and save them to one
+    small file. np.array copies each box, so the full arrays are freed once the file closes."""
+    x0 = np.round(centres[:, 0]).astype(int) - CONTROL_HALF
+    y0 = np.round(centres[:, 1]).astype(int) - CONTROL_HALF
+    size = 2 * CONTROL_HALF + 1
+    boxes = [np.s_[b : b + size, a : a + size] for a, b in zip(x0, y0, strict=True)]
+    with open_asdf(fs, SERIES.format(level="L2", n=n) + "_cal.asdf") as cal:
+        sci = np.array([np.array(cal["data"][b], dtype=np.float32) for b in boxes])
+        err = np.array([np.array(cal["err"][b], dtype=np.float32) for b in boxes])
+        dq = np.array([np.array(cal["dq"][b]) for b in boxes])
+    np.savez(part, sci=sci, err=err, dq=dq, x0=x0, y0=y0)
+
+
+def cut_control_stamps(fs, ctl, cache=CACHE / "control_stamps.npz", threads=4):
+    """Cut 61 × 61 pixel (6.7″) stamps around the δ Scuti star and the binary, in one pass over
+    the 216 calibrated images. Each box follows its star's catalog position.
+
+    As in `cut_stamps`, each exposure is saved to cache/control_stamps/ as soon as it is cut, so
+    an interrupted run resumes where it stopped; at the end they are combined into one file.
+    Arrays are (exposure, target, y, x), targets in the order of `NEW_STAMPS`.
+    """
+    stems = ctl["stems"]
+    if Path(cache).exists():
+        s = dict(np.load(cache))
+        if len(s["sci"]) >= len(stems):
+            print(f"Using {cache}: {len(s['sci'])} exposures × {s['sci'].shape[1]} targets.")
+            return {k: v[: len(stems)] for k, v in s.items()}
+    parts = Path(cache).with_suffix("")
+    parts.mkdir(parents=True, exist_ok=True)
+    centres = np.stack(
+        [np.c_[_filled(ctl[k]["x_psf"][:, 0]), _filled(ctl[k]["y_psf"][:, 0])] for k in NEW_STAMPS],
+        axis=1,
+    )  # (exposure, target, x/y) on the detector
+    todo = [
+        (int(stem.split("_")[0][-3:]), centres[i], parts / f"{stem}.npz")
+        for i, stem in enumerate(stems)
+    ]
+    todo = [t for t in todo if not t[2].exists()]
+    print(f"{len(stems) - len(todo)} exposures already cut; cutting {len(todo)}.")
+    with ThreadPoolExecutor(threads) as pool:
+        for k, _ in enumerate(pool.map(lambda a: _control_stamp(fs, *a), todo)):
+            if (k + 1) % 20 == 0:
+                print(f"  {k + 1} of {len(todo)}", flush=True)
+    files = [dict(np.load(parts / f"{stem}.npz")) for stem in stems]
+    s = {k: np.array([f[k] for f in files]) for k in ("sci", "err", "dq", "x0", "y0")}
+    np.savez(cache, **s)
+    for stem in stems:
+        (parts / f"{stem}.npz").unlink()
+    parts.rmdir()
+    print(
+        f"Cut {len(stems)} × {len(NEW_STAMPS)} stamps of 61 × 61 pixels; saved to {cache} "
+        f"({Path(cache).stat().st_size / 1e6:.0f} MB)."
+    )
+    return s
+
+
+def control_photometry(fs, ctl, stamps, cstamps, epsf):
+    """Five light curves of each control target, each as (flux, error) per exposure: Roman's
+    catalog PSF and 0.4″ aperture fluxes, and our 3-px aperture, PSF fit with our model and PSF
+    fit with Roman's model. The binary's two stars are fitted together; its light curves are
+    those of the eclipsing star."""
+    grouper = SourceGrouper(min_separation=15)  # px; the binary's stars are 8 px apart
+    out = {}
+    for key in CONTROLS:
+        c = ctl[key]
+        if key in NEW_STAMPS:
+            j = NEW_STAMPS.index(key)
+            st = {k: v[:, j] for k, v in cstamps.items()}
+        else:
+            st = stamps
+        x = np.stack([_filled(v) for v in c["x_psf"].T], axis=1) - st["x0"][:, None]
+        y = np.stack([_filled(v) for v in c["y_psf"].T], axis=1) - st["y0"][:, None]
+        pos = np.stack([x, y], axis=-1)  # (exposure, source, x/y) in stamp pixels
+        bad = bad_pixels(st)
+        ap, ap_err = aperture_light_curves(st, pos[:, :1], radii=(3.0,), bad=bad)
+        ours = psf_light_curves(st, pos, epsf, bad=bad, grouper=grouper)
+        roman = psf_light_curves(
+            st, pos, roman_psf(fs, st, pos, verbose=False), bad=bad, grouper=grouper
+        )
+        out[key] = {
+            "Roman catalog: PSF flux": (c["psf_flux"][:, 0], c["psf_flux_err"][:, 0]),
+            "Roman catalog: 0.4″ aperture": (c["aper04_flux"][:, 0], c["aper04_flux_err"][:, 0]),
+            "our 3-px aperture": (ap[0, :, 0], ap_err[0, :, 0]),
+            "our PSF fit": (ours[0][:, 0], ours[1][:, 0]),
+            "PSF fit, Roman's model": (roman[0][:, 0], roman[1][:, 0]),
+        }
+    return out
+
+
+def _fourier(t, y, period, harmonics=3, use=None):
+    """Least-squares Fourier series of the given period, fitted to the finite points (and only
+    those in `use`), with one pass that drops > 5σ outliers. Returns the model as a function."""
+
+    def design(tt):
+        cols = [np.ones_like(tt)]
+        for k in range(1, harmonics + 1):
+            cols += [np.cos(2 * np.pi * k * tt / period), np.sin(2 * np.pi * k * tt / period)]
+        return np.stack(cols, axis=1)
+
+    ok = np.isfinite(y) & (True if use is None else use)
+    for _ in range(2):
+        coef = np.linalg.lstsq(design(t[ok]), y[ok], rcond=None)[0]
+        resid = y - design(t) @ coef
+        ok &= np.abs(resid) < 5 * robust_scatter(resid[ok])
+    return lambda tt: design(np.asarray(tt, dtype=float)) @ coef
+
+
+def _hhmm(hours):
+    return f"{int(hours):02d}:{int(round(hours % 1 * 60)) % 60:02d}"
+
+
+def _hours(hhmm):
+    h, m = hhmm.split(":")
+    return int(h) + int(m) / 60
+
+
+def constant_star_check(ctl, curves):
+    """Scatter of the constant star per method, against its error-array prediction; > 5σ
+    outliers; and how far exposures 19, 179 and 186 sit from the median, in units of scatter."""
+    numbers = [int(stem.split("_")[0][-3:]) for stem in ctl["stems"]]
+    rows = {}
+    for name, (f, e) in curves.items():
+        rel = f / np.nanmedian(f)
+        s = robust_scatter(rel)
+        z = (rel - 1) / s
+        rows[name] = {
+            "scatter (%)": 100 * s,
+            "predicted (%)": 100 * np.nanmedian(e / f),
+            "ratio": s / np.nanmedian(e / f),
+            "> 5σ": int(np.nansum(np.abs(z) > 5)),
+            **{f"exp. {n} (σ)": z[numbers.index(n)] for n in (19, 179, 186)},
+        }
+    table = pd.DataFrame(rows).T
+    print(f"Constant star, {CONTROLS['constant']['name']} (F146 18.6), per 66 s exposure:")
+    print(table.round(2).to_string())
+    return table
+
+
+def pulsator_check(ctl, curves):
+    """For the δ Scuti star and each method: the Lomb-Scargle period, the peak-to-peak amplitude
+    and maxima times of a 3-harmonic Fourier fit at that period, and the scatter around it."""
+    t = ctl["utc"]
+    p = CONTROLS["pulsator"]
+    predicted = np.array([_hours(e) for e in p["events"]])
+    fine = np.linspace(t.min(), t.max(), 20000)
+    rows, models = {}, {}
+    for name, (f, e) in curves.items():
+        rel = f / np.nanmedian(f)
+        ok = np.isfinite(rel)
+        freq = np.linspace(1 / 4, 1 / 0.5, 20000)  # periods of 0.5 to 4 h
+        power = LombScargle(t[ok], rel[ok]).power(freq)
+        period = 1 / freq[np.argmax(power)]
+        model = _fourier(t, rel, period)
+        m = model(fine)
+        peaks = fine[find_peaks(m)[0]]
+        late = [
+            60 * (peaks[np.argmin(np.abs(peaks - tp))] - tp)
+            for tp in predicted
+            if np.abs(peaks - tp).min() < period / 2
+        ]
+        rows[name] = {
+            "period (h)": period,
+            "vs OGLE (%)": 100 * (period / p["period_h"] - 1),
+            "peak to peak (%)": 100 * np.ptp(model(np.linspace(0, period, 500))),
+            "maxima": " ".join(_hhmm(x) for x in peaks),
+            "later than predicted (min)": np.mean(late),
+            "residual scatter (%)": 100 * robust_scatter(rel - model(t)),
+            "predicted (%)": 100 * np.nanmedian(e / f),
+        }
+        models[name] = model
+    table = pd.DataFrame(rows).T
+    print(
+        f"δ Scuti star {p['name']}: OGLE period {p['period_h']:.4f} h, I-band amplitude "
+        f"{p['amp_I']} mag ({100 * (10 ** (0.4 * p['amp_I']) - 1):.0f} % in flux). Predicted "
+        f"maxima {', '.join(p['events'])} UTC ± {p['event_err_min']} min."
+    )
+    with pd.option_context("display.width", 200, "display.max_colwidth", 40):
+        print(table.to_string(float_format=lambda v: f"{v:.2f}"))
+    return table, models
+
+
+def _eclipse(t, period, depth, t0, width, *c):
+    """A Fourier series of the given period (coefficients c: mean, then cos and sin of each
+    harmonic) times a Gaussian dip of the given depth, centre and width."""
+    m = c[0] + sum(
+        c[2 * k - 1] * np.cos(2 * np.pi * k * t / period)
+        + c[2 * k] * np.sin(2 * np.pi * k * t / period)
+        for k in range(1, (len(c) - 1) // 2 + 1)
+    )
+    return m * (1 - depth * np.exp(-0.5 * ((t - t0) / width) ** 2))
+
+
+def binary_check(ctl, curves, harmonics=2):
+    """For the binary and each method: fit a 2-harmonic Fourier series at OGLE's period times a
+    Gaussian dip, to all points at once. Reports the dip's time and depth, and the scatter around
+    the fit.
+
+    The eclipse is about 3 h wide and the series covers only two-thirds of an orbit, so the depth
+    depends on the assumed out-of-eclipse model: compare depths between methods, not with OGLE.
+    """
+    t = ctl["utc"]
+    b = CONTROLS["binary"]
+    predicted = _hours(b["events"][0])
+    rows, models = {}, {}
+    for name, (f, e) in curves.items():
+        rel = f / np.nanmedian(f)
+        ok = np.isfinite(rel)
+        p, cov = curve_fit(
+            lambda tt, *q: _eclipse(tt, b["period_h"], *q),
+            t[ok],
+            rel[ok],
+            p0=[0.08, predicted, 0.6, 1] + [0] * (2 * harmonics),
+        )
+        fit = _eclipse(t, b["period_h"], *p)
+        rows[name] = {
+            "time (UTC)": _hhmm(p[1]),
+            "later than predicted (min)": 60 * (p[1] - predicted),
+            "± (min)": 60 * np.sqrt(cov[1, 1]),
+            "depth (%)": 100 * p[0],
+            "± (%)": 100 * np.sqrt(cov[0, 0]),
+            "FWHM (min)": 60 * 2.355 * abs(p[2]),
+            "residual scatter (%)": 100 * robust_scatter(rel / fit),
+            "predicted (%)": 100 * np.nanmedian(e / f),
+        }
+        models[name] = lambda tt, p=p: _eclipse(np.asarray(tt, dtype=float), b["period_h"], *p)
+    table = pd.DataFrame(rows).T
+    print(
+        f"Eclipsing binary {b['name']}: OGLE period {b['period_h']:.4f} h; I-band eclipse depths "
+        f"{b['depth_I'][0]} and {b['depth_I'][1]} mag; secondary eclipse predicted at "
+        f"{b['events'][0]} UTC ± {b['event_err_min']} min. Depths below compare methods only."
+    )
+    with pd.option_context("display.width", 200):
+        print(table.to_string(float_format=lambda v: f"{v:.2f}"))
+    return table, models
+
+
+def control_light_curve_plot(ctl, phot, pulsator_models, binary_models):
+    """One row per target, every method offset vertically, predicted event times shaded."""
+    t = ctl["utc"]
+    steps = {"constant": 14, "pulsator": 20, "binary": 15}
+    fig, axes = plt.subplots(3, 1, figsize=(11, 14), layout="constrained")
+    for ax, (key, curves) in zip(axes, phot.items(), strict=True):
+        c = CONTROLS[key]
+        step = steps[key]
+        for k, (name, (f, _)) in enumerate(curves.items()):
+            rel = 100 * (f / np.nanmedian(f) - 1) - k * step
+            ax.plot(t, rel, ".", ms=3, color=f"C{k}")
+            if key == "pulsator":
+                fine = np.linspace(t.min(), t.max(), 2000)
+                ax.plot(fine, 100 * (pulsator_models[name](fine) - 1) - k * step, "k-", lw=0.8)
+            if key == "binary":
+                fine = np.linspace(t.min(), t.max(), 2000)
+                ax.plot(fine, 100 * (binary_models[name](fine) - 1) - k * step, "k-", lw=0.8)
+            ax.text(t.max() + 0.08, -k * step, name, va="center", fontsize=9, color=f"C{k}")
+        for e in c.get("events", ()):
+            h, w = _hours(e), c["event_err_min"] / 60
+            ax.axvspan(h - w, h + w, color="0.85", zorder=0)
+        title = f"{c['label']}: {c['name']}, F146 {c['f146']:.1f}"
+        if key == "constant":
+            numbers = [int(stem.split("_")[0][-3:]) for stem in ctl["stems"]]
+            for n in (19, 179, 186):
+                ax.axvline(t[numbers.index(n)], color="0.6", ls=":", lw=1)
+            title += "\ndotted: exposures 19, 179 and 186 (outliers in Roman's catalogs)"
+        if "events" in c:
+            title += f"\ngrey: {c['event']} ± {c['event_err_min']} min; black: fit"
+        ax.set(
+            title=title,
+            ylabel=f"brightness − median (%), offset by {step} %",
+            xlim=(t.min() - 0.1, t.max() + 1.7),
+            ylim=(-(len(curves) - 1) * step - 0.75 * step, 0.75 * step),
+        )
+        ticks = np.arange(np.ceil(t.min()), t.max() + 0.01)
+        ax.set_xticks(ticks, [f"{x:02.0f}:00" for x in ticks])
+    axes[-1].set_xlabel("UTC on 17 November 2026 (middle of each exposure)")
+    save(fig, "9_control_light_curves")
+
+
+def control_precision_plot(constant, pulsator, binary):
+    """Scatter per method for each target: for the constant star around its median, for the
+    variables around their fitted curve. Black ticks: the scatter the error arrays predict."""
+    panels = (
+        ("constant star: scatter", constant["scatter (%)"], constant["predicted (%)"]),
+        (
+            "δ Scuti star: scatter around the fit",
+            pulsator["residual scatter (%)"],
+            pulsator["predicted (%)"],
+        ),
+        (
+            "binary: scatter around the fit",
+            binary["residual scatter (%)"],
+            binary["predicted (%)"],
+        ),
+    )
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2), sharey=True, layout="constrained")
+    for ax, (title, measured, predicted) in zip(axes, panels, strict=True):
+        y = np.arange(len(measured))[::-1]
+        measured = measured.astype(float)
+        ax.barh(y, measured, color=[f"C{k}" for k in range(len(measured))], height=0.6)
+        ax.plot(predicted.astype(float), y, "k|", ms=22, mew=2.5)
+        for yy, v in zip(y, measured, strict=True):
+            ax.text(v + 0.03 * measured.max(), yy, f"{v:.2f}", va="center", fontsize=9)
+        ax.set(title=title, xlabel="scatter per 66 s exposure (%)", xlim=(0, 1.2 * measured.max()))
+    axes[0].set_yticks(np.arange(len(measured))[::-1], list(measured.index))
+    fig.legend(
+        [Line2D([], [], color="k", marker="|", ls="", ms=14, mew=2.5)],
+        ["predicted from the error array"],
+        loc="outside lower center",
+    )
+    save(fig, "9_control_precision")
