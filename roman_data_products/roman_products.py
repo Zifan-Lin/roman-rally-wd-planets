@@ -8,6 +8,7 @@ Every file is read from the public anonymous S3 bucket ``stpubdata``.
 import importlib
 import inspect
 import json
+import urllib.request
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
 from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
 from photutils.background import LocalBackground, MMMBackground
-from photutils.psf import EPSFBuilder, EPSFStars, PSFPhotometry, extract_stars
+from photutils.psf import EPSFBuilder, EPSFStars, ImagePSF, PSFPhotometry, extract_stars
 from roman_datamodels.dqflags import pixel as PIXEL_FLAGS
 from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates, maximum_filter
 from scipy.signal import find_peaks
@@ -452,7 +453,7 @@ BAD_PIXEL_KINDS = (
     ("other bad pixel", "", "#8c564b"),
     ("saturated, still measured", "SATURATED", "#1f77b4"),
     ("cosmic-ray jump (JUMP_DET)", "JUMP_DET", "#17becf"),
-    ("other flag", "", "#bcbd22"),
+    ("flagged but still used\n(mostly bad, warm or hot,\nnot DO_NOT_USE)", "", "#bcbd22"),
 )
 
 
@@ -462,7 +463,7 @@ def bad_pixel_kinds(dq):
     dnu = (dq & DO_NOT_USE) > 0
     for k, (_, names, _) in enumerate(BAD_PIXEL_KINDS):
         group = dnu if k < 5 else ~dnu & (dq > 0)
-        if names:  # "other bad pixel" and "other flag" take whatever is left in their group
+        if names:  # "other bad pixel" and the last kind take whatever is left in their group
             group = group & ((dq & sum(int(PIXEL_FLAGS[n]) for n in names.split("|"))) > 0)
         kind[(kind < 0) & group] = k
     return kind
@@ -971,6 +972,198 @@ def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5):
         )
         out[i] = np.c_[t["flux_fit"], t["flux_err"]]
     return out[..., 0], out[..., 1]
+
+
+# ------------------------------------------------- 5.3 Roman's own PSF model
+CRDS = "https://roman-crds.stsci.edu/unchecked_get/references/roman/"
+
+
+def roman_psf(fs, stamps, pos, half=12):
+    """The PSF model Roman's pipeline used for the catalog PSF fluxes of these images.
+
+    Its name is in the L2 file (meta.ref_file.epsf); the file is public on Roman's calibration
+    reference server (CRDS) and is downloaded once to cache/. It holds a grid of models across
+    the detector. We take the one nearest the white dwarf, at the pipeline's default focus and
+    spectral type, and keep the central 2 × `half` + 1 pixels (the file normalises its models
+    within 12 px).
+    """
+    with open_asdf(fs, SERIES.format(level="L2", n=EXAMPLE) + "_cal.asdf") as cal:
+        name = str(cal["meta"]["ref_file"]["epsf"]).removeprefix("crds://")
+    path = CACHE / name
+    if not path.exists():
+        urllib.request.urlretrieve(CRDS + name, path)
+    with asdf.open(path, memmap=False) as f:
+        meta, cube = f["roman"]["meta"], np.array(f["roman"]["psf"])
+        instrument = dict(meta["instrument"])
+        over = int(meta["oversample"])
+        grid_x, grid_y = np.array(meta["pixel_x"]), np.array(meta["pixel_y"])
+        types, focus = list(meta["spectral_type"]), list(meta["defocus"])
+        jitter = [float(meta[k]) for k in ("jitter_major", "jitter_minor")]
+        about = str(meta["description"]).split(". ")[0]
+    x_det = np.median(pos[:, 0, 0] + stamps["x0"])
+    y_det = np.median(pos[:, 0, 1] + stamps["y0"])
+    k = int(np.argmin(np.hypot(grid_x - x_det, grid_y - y_det)))
+    spectral = 1 if len(types) > 1 else 0  # romancal's default: G2V when there are several
+    same = all(np.array_equal(cube[0, 0, k], cube[0, j, k]) for j in range(len(types)))
+    print(f"{name}: {about}.")
+    print(
+        f"Detector {instrument['detector']}, filter {instrument['optical_element']}; "
+        f"model grid {over} times finer than the pixels; array (focus, spectral type, "
+        f"position, y, x) = {cube.shape}."
+    )
+    print(
+        f"{len(grid_x)} positions on the detector, x = {sorted(set(grid_x))}, "
+        f"y = {sorted(set(grid_y))}. Spectral types {types}; focus offsets {focus}."
+    )
+    print(
+        f"Pointing jitter built into the model: {jitter[0]:.1f} × {jitter[1]:.1f} mas, "
+        f"against a PSF about 120 mas wide."
+    )
+    print(
+        f"White dwarf at detector ({x_det:.0f}, {y_det:.0f}); nearest grid point "
+        f"({grid_x[k]:g}, {grid_y[k]:g}), {np.hypot(grid_x[k] - x_det, grid_y[k] - y_det):.0f} "
+        f"px away. Using focus {focus[0]} and spectral type {types[spectral]}, the pipeline's "
+        "default" + (" (all three spectral types hold the same image)." if same else ".")
+    )
+    c, h = cube.shape[-1] // 2, half * over
+    return ImagePSF(cube[0, spectral, k, c - h : c + h + 1, c - h : c + h + 1], oversampling=over)
+
+
+def psf_on_grid(model, step=0.5, half=7.5):
+    """Model on a square grid of spacing `step` pixels out to `half` px, centred on its light
+    within 2 px and scaled to unit sum within `half` px. Both models are effective PSFs (already
+    integrated over a pixel), so they can be compared value by value."""
+    m = model.copy()
+    m.flux = 1.0
+    c = np.arange(-half, half + step / 2, step)
+    xx, yy = np.meshgrid(c, c)
+    x0 = y0 = 0.0
+    for _ in range(5):
+        m.x_0, m.y_0 = x0, y0
+        image = m(xx, yy)
+        w = np.where(np.hypot(xx, yy) <= 2, image, 0)
+        x0 -= (w * xx).sum() / w.sum()
+        y0 -= (w * yy).sum() / w.sum()
+    m.x_0, m.y_0 = x0, y0
+    image = m(xx, yy)
+    r = np.hypot(xx, yy)
+    return c, image / image[r <= half].sum(), r
+
+
+def psf_numbers(model):
+    """Width at half maximum along x and y, light inside 1.5-6 px, and elongation from second
+    moments inside 3 px, on a grid 10 times finer than the pixels."""
+    c, image, r = psf_on_grid(model, step=0.1)
+    xx, yy = np.meshgrid(c, c)
+    mid = len(c) // 2
+    out = {}
+    finer = np.linspace(c[0], c[-1], 20 * len(c))
+    for axis, cut in (("x", image[mid]), ("y", image[:, mid])):
+        level = np.interp(finer, c, cut / cut.max())
+        out[f"FWHM along {axis} (px)"] = np.ptp(finer[level >= 0.5])
+    for radius in (1.5, 2, 3, 4, 6):
+        out[f"light within {radius:g} px (%)"] = 100 * image[r <= radius].sum()
+    w = np.where(r <= 3, np.clip(image, 0, None), 0)
+    mxx, myy = (w * xx**2).sum() / w.sum(), (w * yy**2).sum() / w.sum()
+    mxy = (w * xx * yy).sum() / w.sum()
+    big, small = np.linalg.eigvalsh([[mxx, mxy], [mxy, myy]])[::-1]
+    out["elongation (long ÷ short axis)"] = np.sqrt(big / small)
+    out["long axis (deg from +x)"] = np.degrees(0.5 * np.arctan2(2 * mxy, mxx - myy)) % 180
+    return out
+
+
+def compare_psfs(epsf, roman):
+    """Our empirical PSF against Roman's model, on the same grid, centre and normalisation."""
+    c, ours, r = psf_on_grid(epsf)
+    _, theirs, _ = psf_on_grid(roman)
+    ext = (c[0] - 0.25, c[-1] + 0.25, c[0] - 0.25, c[-1] + 0.25)
+    top = np.log10(max(ours.max(), theirs.max()))
+    fig, ax = plt.subplot_mosaic(
+        [["ours", "roman", "diff"], ["cut", "cut", "ee"]],
+        figsize=(15, 9.5),
+        layout="constrained",
+        height_ratios=(1, 0.8),
+    )
+    for key, image, title in (
+        ("ours", ours, "Our empirical PSF"),
+        ("roman", theirs, "Roman's model"),
+    ):
+        im = ax[key].imshow(
+            np.log10(np.clip(image, 1e-9, None)), cmap="magma", vmin=top - 4, vmax=top, extent=ext
+        )
+        ax[key].set(title=f"{title} (log scale)", xlabel="x (pixels)", ylabel="y (pixels)")
+    fig.colorbar(
+        im, ax=[ax["ours"], ax["roman"]], label="log10 share of the light per cell", shrink=0.8
+    )
+    diff = 100 * (ours - theirs) / theirs.max()
+    lim = np.abs(diff).max()
+    im = ax["diff"].imshow(diff, cmap="RdBu_r", vmin=-lim, vmax=lim, extent=ext)
+    ax["diff"].set(title="Ours − Roman's", xlabel="x (pixels)")
+    fig.colorbar(im, ax=ax["diff"], label="% of Roman's peak", shrink=0.8)
+    mid = len(c) // 2
+    for image, color, name in ((ours, "k", "ours"), (theirs, "C0", "Roman's")):
+        ax["cut"].plot(c, image[mid], "-", c=color, label=f"{name}, along x")
+        ax["cut"].plot(c, image[:, mid], "--", c=color, label=f"{name}, along y")
+    ax["cut"].set(
+        yscale="log",
+        ylim=(10 ** (top - 4.5), 10 ** (top + 0.3)),
+        xlim=(c[0], c[-1]),
+        xlabel="distance from the centre (pixels)",
+        ylabel="share of the light per cell",
+        title="Cuts through the centre",
+    )
+    ax["cut"].legend(loc="upper right", fontsize=9)
+    radii = np.arange(0.5, 7.51, 0.25)
+    fine = {name: psf_on_grid(m, step=0.1) for name, m in (("ours", epsf), ("Roman's", roman))}
+    for (name, (_, image, rr)), color in zip(fine.items(), ("k", "C0"), strict=True):
+        ax["ee"].plot(radii, [100 * image[rr <= x].sum() for x in radii], c=color, label=name)
+    ax["ee"].set(
+        xlabel="radius (pixels)",
+        ylabel="light inside the radius (%)",
+        title="Encircled light (100 % at 7.5 px)",
+        ylim=(0, 102),
+    )
+    ax["ee"].legend(loc="lower right")
+    fig.text(
+        0.01,
+        -0.01,
+        "Grid twice as fine as the pixels (one cell = 0.5 × 0.5 px); each model centred on its "
+        "light within 2 px and scaled to unit sum within 7.5 px.",
+        fontsize=9,
+    )
+    save(fig, "5_psf_compare")
+    table = pd.DataFrame({"ours": psf_numbers(epsf), "Roman's": psf_numbers(roman)})
+    print(table.round(2).to_string())
+    return table
+
+
+def psf_model_test(lc, stamps, pos, ours, epsf, roman, bins=(18, 19, 20, 21, 22, 22.5)):
+    """The same PSF photometry as section 5.2 with Roman's model: the comparison stars with a
+    5 × 5 fit box, and the white dwarf with the 9 × 9 box of section 8."""
+    flux, err = psf_light_curves(stamps, pos, roman)
+    table = precision_table(lc, {"our model": ours, "Roman's model": (flux, err)})
+    rows = {}
+    for a, b in zip(bins[:-1], bins[1:], strict=True):
+        sel = table.mag.between(a, b)
+        rows[f"{a}-{b}"] = {
+            "stars": int(sel.sum()),
+            "our model (%)": 100 * np.nanmedian(table["our model"][sel]),
+            "Roman's model (%)": 100 * np.nanmedian(table["Roman's model"][sel]),
+            "predicted (%)": 100 * np.nanmedian(table["our model predicted"][sel]),
+        }
+    print("Median scatter per 66 s exposure, comparison stars, by F146 magnitude:")
+    print(pd.DataFrame.from_dict(rows, orient="index").round(2).to_string())
+    better = np.mean(table["Roman's model"] < table["our model"])
+    print(f"Stars where Roman's model gives the lower scatter: {100 * better:.0f} %.")
+    print("\nThe white dwarf, 9 × 9 fit box, DO_NOT_USE pixels skipped:")
+    for name, model in (("our model", epsf), ("Roman's model", roman)):
+        f = psf_light_curves(stamps, pos[:, :1], model, fit_size=9)[0][:, 0]
+        rel = 100 * (f / np.nanmedian(f) - 1)
+        print(
+            f"   {name:14s} scatter {robust_scatter(rel):.2f} %, lowest point "
+            f"{np.nanmin(rel):+.1f} %, highest {np.nanmax(rel):+.1f} %"
+        )
+    return flux, err
 
 
 # ------------------------------------------------- 6. which light curve is most precise?
