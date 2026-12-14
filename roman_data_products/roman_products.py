@@ -29,7 +29,8 @@ from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photo
 from photutils.background import LocalBackground, MMMBackground
 from photutils.psf import EPSFBuilder, EPSFStars, PSFPhotometry, extract_stars
 from roman_datamodels.dqflags import pixel as PIXEL_FLAGS
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
+from scipy.signal import find_peaks
 
 ROOT = "stpubdata/roman/public"
 SERIES = ROOT + "/1018/{level}/r0101801003001001{n:03d}_0001_wfi13_f146"
@@ -385,6 +386,27 @@ def flag_maps(ex):
     return table
 
 
+def bad_pixel_census(ex, radius=10):
+    """List the DO_NOT_USE pixels near the white dwarf with every flag each one carries."""
+    yy, xx = np.nonzero(ex["dq"] & DO_NOT_USE)
+    d = np.hypot(xx - ex["x"], yy - ex["y"])
+    near = d <= radius
+    table = pd.DataFrame(
+        {
+            "x": xx[near],
+            "y": yy[near],
+            "distance (px)": d[near].round(1),
+            "flags": [" + ".join(flag_names(v)) for v in ex["dq"][yy[near], xx[near]]],
+        }
+    ).sort_values("distance (px)")
+    print(
+        f"{len(table)} DO_NOT_USE pixels within {radius} pixels of the white dwarf in exposure "
+        f"{ex['n']}, grouped by the flags they carry:"
+    )
+    print(table.groupby("flags").size().rename("pixels").to_string())
+    return table
+
+
 # ---------------------------------------------------------------- 3. catalogs and coadds
 def detector_catalog(fs, ex):
     """Open the catalog Roman made from this one exposure and overlay it on the image."""
@@ -518,23 +540,23 @@ def coadd_view(fs, n=EXAMPLE):
     )
 
 
-def color_image(fs):
-    """F062 / F129 / F146 picture of the field from program 1006 (9-10 November), white dwarf
-    circled."""
-    bands = {}
-    for band, visit in (("f062", "002035"), ("f129", "004035"), ("f146", "007035")):
-        with open_asdf(
-            fs, f"{ROOT}/1006/L3/r01006_p_v01001001{visit}_082m68x30y41_{band}_coadd.asdf"
-        ) as coadd:
+def color_image(fs, bands=(("f184", "006035"), ("f106", "003035"), ("f062", "002035"))):
+    """Color picture of the field from three program 1006 coadds (9-10 November): red, green and
+    blue in that order, given as (filter, visit). The white dwarf is circled."""
+    cuts = {}
+    for band, visit in bands:
+        path = f"{ROOT}/1006/L3/r01006_p_v01001001{visit}_082m68x30y41_{band}_coadd.asdf"
+        with open_asdf(fs, path) as coadd:
             box, pos, wcs, origin, step = _coadd_cut(coadd)
-            bands[band] = (np.array(coadd["data"][box]), wcs, origin, pos)
-    red, wcs_r, origin_r, pos = bands["f146"]
-    yy, xx = np.indices(red.shape, dtype=float)
+            cuts[band] = (np.array(coadd["data"][box]), wcs, origin, pos)
+    first = bands[0][0]
+    grid, wcs_r, origin_r, pos = cuts[first]
+    yy, xx = np.indices(grid.shape, dtype=float)
     ra, dec = wcs_r.pixel_to_world_values(xx + origin_r[0], yy + origin_r[1])
     channels = []
-    for band in ("f146", "f129", "f062"):
-        image, wcs, origin, _ = bands[band]
-        if band != "f146":
+    for band, _ in bands:
+        image, wcs, origin, _ = cuts[band]
+        if band != first:  # resample onto the first filter's pixel grid
             bx, by = np.asarray(wcs.world_to_pixel_values(ra, dec)) - origin[:, None, None]
             image = map_coordinates(image, [by, bx], order=1, cval=np.nan)
         scaled = np.nan_to_num(np.clip(image / np.nanpercentile(image, 99.5), 0, 1))
@@ -542,8 +564,9 @@ def color_image(fs):
     fig, ax = plt.subplots(figsize=(6.5, 6.5), layout="constrained")
     ax.imshow(np.clip(np.stack(channels, axis=-1), 0, 1))
     ax.plot(*pos, "o", ms=26, mfc="none", mec="w", mew=1.2)
+    names = [b.upper() for b, _ in bands]
     ax.set(
-        title="F062 (blue), F129 (green), F146 (red); white dwarf circled",
+        title=f"{names[2]} (blue), {names[1]} (green), {names[0]} (red); white dwarf circled",
         xlabel=f"x ({step:.3f}″ pixels)",
         ylabel="y",
     )
@@ -1043,6 +1066,330 @@ def sky_noise(stamps, radius=3.0, n=150):
 
 
 # ---------------------------------------------------------------- 8. the white dwarf
+def bad_pixel_map(stamps, pos, lc, radius=4.0):
+    """How often each detector pixel along the white dwarf's path is DO_NOT_USE, and how many
+    such pixels fall inside its aperture in each exposure."""
+    n = len(stamps["sci"])
+    tx, ty = pos[:, 0, 0] + stamps["x0"], pos[:, 0, 1] + stamps["y0"]
+    x_lo, x_hi = int(tx.min()) - 12, int(tx.max()) + 13
+    y_lo, y_hi = int(ty.min()) - 12, int(ty.max()) + 13
+    flagged = np.zeros((y_hi - y_lo, x_hi - x_lo))
+    combos = {"always": {}, "sometimes": {}}
+    for i in range(n):
+        sub = stamps["dq"][i][
+            y_lo - stamps["y0"][i] : y_hi - stamps["y0"][i],
+            x_lo - stamps["x0"][i] : x_hi - stamps["x0"][i],
+        ]
+        flagged += (sub & DO_NOT_USE) > 0
+    frac = flagged / n
+    yy, xx = np.indices(stamps["sci"].shape[1:])
+    inside = np.array(
+        [
+            int(
+                ((stamps["dq"][i] & DO_NOT_USE) > 0)[
+                    np.hypot(xx - pos[i, 0, 0], yy - pos[i, 0, 1]) <= radius
+                ].sum()
+            )
+            for i in range(n)
+        ]
+    )
+    i = int(np.argmax(inside))  # an exposure with bad pixels under the star, to read their flags
+    sub = stamps["dq"][i][
+        y_lo - stamps["y0"][i] : y_hi - stamps["y0"][i],
+        x_lo - stamps["x0"][i] : x_hi - stamps["x0"][i],
+    ]
+    for kind, sel in (("always", frac == 1), ("sometimes", (frac > 0) & (frac < 1))):
+        for v in sub[sel & ((sub & DO_NOT_USE) > 0)]:
+            key = " + ".join(flag_names(v))
+            combos[kind][key] = combos[kind].get(key, 0) + 1
+    fig, ax = plt.subplots(1, 2, figsize=(14, 5), layout="constrained", width_ratios=(1, 1.4))
+    ext = (x_lo - 0.5, x_hi - 0.5, y_lo - 0.5, y_hi - 0.5)
+    im = ax[0].imshow(frac, cmap="Reds", vmin=0, vmax=1, extent=ext)
+    sc = ax[0].scatter(tx, ty, c=lc["hours"], s=6, cmap="viridis")
+    fig.colorbar(im, ax=ax[0], label="share of exposures flagged DO_NOT_USE", shrink=0.8)
+    fig.colorbar(sc, ax=ax[0], label="hours", shrink=0.8)
+    ax[0].set(
+        title="Bad pixels along the white dwarf's path", xlabel="detector x", ylabel="detector y"
+    )
+    ax[1].plot(lc["hours"], inside, ".", c="k", ms=4)
+    ax[1].set(
+        title=f"DO_NOT_USE pixels within {radius:g} px of the white dwarf",
+        xlabel="hours since the first exposure",
+        ylabel="pixels",
+    )
+    save(fig, "8_bad_pixel_map")
+    for kind in ("always", "sometimes"):
+        count = int((frac == 1).sum() if kind == "always" else ((frac > 0) & (frac < 1)).sum())
+        label = "every exposure" if kind == "always" else "only some exposures"
+        print(f"Pixels in this box flagged DO_NOT_USE in {label}: {count}. Their flags:")
+        for key, k in sorted(combos[kind].items(), key=lambda kv: -kv[1]):
+            print(f"   {k:4d} × {key}")
+    print(
+        f"The white dwarf's {radius:g}-px aperture holds a DO_NOT_USE pixel in "
+        f"{int((inside > 0).sum())} of {n} exposures."
+    )
+
+
+def deep_reference(stamps, pos):
+    """Median of all exposures, aligned on the white dwarf to the nearest pixel: a deep image of
+    the static field. Bad pixels are left out of the median."""
+    image = quiet_nanmedian(np.where(bad_pixels(stamps), np.nan, stamps["sci"]), axis=0)
+    single = stamps["sci"][len(stamps["sci"]) // 2]
+    pixel_noise = np.nanmedian(robust_scatter(stamps["sci"], axis=0))  # one exposure
+    ref_noise = 1.253 * pixel_noise / np.sqrt(len(stamps["sci"]))  # a median is 1.25× noisier
+    print(
+        f"Pixel noise: {pixel_noise:.2f} DN/s in one exposure, about {ref_noise:.3f} DN/s in the "
+        f"median of {len(stamps['sci'])}: {2.5 * np.log10(pixel_noise / ref_noise):.1f} mag deeper."
+    )
+    print(
+        f"The white dwarf's sub-pixel position varies by up to "
+        f"{np.ptp(pos[:, 0, 0]):.1f} × {np.ptp(pos[:, 0, 1]):.1f} px, which slightly blurs stars."
+    )
+    zoom = np.s_[HALF - 70 : HALF + 71, HALF - 70 : HALF + 71]
+    fig, ax = plt.subplots(1, 2, figsize=(12, 6), layout="constrained")
+    for a, im, title in (
+        (ax[0], single, "One exposure"),
+        (ax[1], image, "Median of all exposures"),
+    ):
+        a.imshow(
+            np.arcsinh((im[zoom] - 3.2) / 1.0),
+            cmap="gray",
+            vmin=-1,
+            vmax=7,
+            extent=(HALF - 70.5, HALF + 70.5, HALF - 70.5, HALF + 70.5),
+        )
+        a.plot(HALF, HALF, "o", ms=30, mfc="none", mec="C0", mew=1.5)
+        a.set(title=f"{title}, 15″", xlabel="x (pixels)")
+    ax[0].set_ylabel("y (pixels)")
+    save(fig, "8_deep_reference")
+    return image
+
+
+def _polar(image, centre, r, angle_deg):
+    t = np.radians(angle_deg)
+    xy = [centre[1] + r * np.sin(t), centre[0] + r * np.cos(t)]
+    return map_coordinates(image, xy, order=1, cval=np.nan)
+
+
+def spike_angles(ref, star, radii=(60, 110)):
+    """Angles of the diffraction spikes of `star`: strong peaks in its brightness against angle
+    that have a partner 180° away (each spike has one on the opposite side of the star)."""
+    angles = np.arange(-180, 180, 0.2)
+    rr = np.arange(*radii, 1.0)
+    profile = np.array([np.nanmedian(_polar(ref, star, rr, a)) for a in angles])
+    profile = np.nan_to_num(profile - np.nanmedian(profile))
+    peaks, _ = find_peaks(profile, height=0.2 * profile.max(), distance=10)
+    found = angles[peaks]
+    return np.array([a for a in found if np.min(np.abs((found - a) % 360 - 180)) < 1.0])
+
+
+def spike_variation(stamps, pos, star, angles, along=(25, 60)):
+    """Light in the spikes of `star`, 25-60 px out, in each exposure relative to its median.
+    Stamps follow the white dwarf, and the star moves with it."""
+    shift = pos[:, 0, :] - np.median(pos[:, 0, :], axis=0)
+    offsets, a = np.arange(-8, 8.01, 0.5), np.arange(*along, 0.5)
+    series = []
+    for angle in angles:
+        t = np.radians(angle)
+        u, n = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+        light = []
+        for i in range(len(stamps["sci"])):
+            image = np.where(stamps["dq"][i] & DO_NOT_USE, np.nan, stamps["sci"][i])
+            c = star + shift[i]
+            cut = np.array(
+                [
+                    np.nanmedian(
+                        map_coordinates(
+                            image,
+                            (c[:, None] + u[:, None] * a + n[:, None] * o)[::-1],
+                            order=1,
+                            cval=np.nan,
+                        )
+                    )
+                    for o in offsets
+                ]
+            )
+            light.append(
+                np.nansum(cut[np.abs(offsets) < 3] - np.nanmedian(cut[np.abs(offsets) >= 5]))
+            )
+        series.append(np.array(light) / np.median(light))
+    return np.mean(series, axis=0)
+
+
+def light_in_aperture(ref, rows, lc, stamps, pos, radius=4.0, min_peak=300, neighbour_px=25):
+    """Estimate how much light the diffraction spikes of the bright stars add to the white
+    dwarf's aperture, after the same sky subtraction as our photometry, and list the catalogued
+    stars around it.
+
+    All stars share the same spike pattern. The spikes' angles and their brightness at each
+    distance are measured on the brightest star in the stamp, and scaled to the other bright
+    stars by the brightness of their halos 8-20 pixels out.
+    """
+    wd = np.array([np.median(pos[:, 0, 0]), np.median(pos[:, 0, 1])])
+    aperture, ring = CircularAperture(wd, radius), CircularAnnulus(wd, *BACKGROUND)
+    sky = sky_level(ring.to_mask(method="center").get_values(ref))
+    wd_flux = aperture_photometry(ref, aperture)["aperture_sum"][0] - sky * aperture.area
+    smooth = gaussian_filter(np.where(np.isfinite(ref), ref, np.nanmax(ref)), 2)
+    ys, xs = np.nonzero((smooth == maximum_filter(smooth, 15)) & (smooth > min_peak))
+    stars = [
+        np.array([x, y], float)
+        for x, y in zip(xs, ys, strict=True)
+        if np.hypot(x - wd[0], y - wd[1]) > 8
+    ]
+    stars.sort(key=lambda st: -smooth[int(st[1]), int(st[0])])
+    reference = stars[0]
+    angles = spike_angles(ref, reference)
+    background = sky_level(ref)
+    halo_r, halo_a = np.arange(8, 21), np.arange(-180, 180, 1.0)
+
+    def halo(star):
+        return np.array([np.nanmedian(_polar(ref, star, r, halo_a)) for r in halo_r]) - background
+
+    ref_halo = halo(reference)
+    yy, xx = np.indices(ref.shape)
+    near = (np.abs(xx - wd[0]) < 25) & (np.abs(yy - wd[1]) < 25)
+    offsets = np.arange(-10, 10.01, 0.5)
+    rows_out, drawn = [], []
+    for star in stars:
+        ratio = 1.0 if star is reference else float(np.median(halo(star) / ref_halo))
+        for angle in angles:
+            t = np.radians(angle)
+            u, n = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+            along, perp = np.dot(wd - star, u), np.dot(wd - star, n)
+            if along <= 0 or abs(perp) > radius + 4:
+                continue
+            # the reference star's spike at the same angle and distance, across the ridge
+            a = np.arange(along - 5, along + 5.01, 0.5)
+            cut = np.array(
+                [
+                    np.nanmedian(
+                        map_coordinates(
+                            ref,
+                            (reference[:, None] + u[:, None] * a + n[:, None] * o)[::-1],
+                            order=1,
+                            cval=np.nan,
+                        )
+                    )
+                    for o in offsets
+                ]
+            )
+            if star is reference:  # the white dwarf sits on this cut: use the far side only
+                cut = np.array(
+                    [
+                        np.nanmedian(
+                            map_coordinates(
+                                ref,
+                                (
+                                    reference[:, None]
+                                    + u[:, None] * (along + 15 + a - a[0])
+                                    + n[:, None] * o
+                                )[::-1],
+                                order=1,
+                                cval=np.nan,
+                            )
+                        )
+                        for o in offsets
+                    ]
+                )
+            if not np.isfinite(cut).all():
+                continue  # the reference star's spike leaves the stamp at that distance
+            cut = ratio * (cut - np.median(cut[np.abs(offsets) >= 6]))
+            p = (xx - star[0]) * n[0] + (yy - star[1]) * n[1]
+            model = np.where(near & (np.abs(p) < 6), np.interp(p, offsets, cut), 0.0)
+            net = aperture_photometry(model, aperture)["aperture_sum"][0] - aperture.area * (
+                sky_level(ring.to_mask(method="center").get_values(model))
+            )
+            drawn.append((star, t, perp, cut))
+            rows_out.append(
+                {
+                    "bright star at": f"({star[0]:.0f}, {star[1]:.0f})",
+                    "brightness vs brightest": round(ratio, 3),
+                    "spike angle (deg)": round(angle, 1),
+                    "distance (px)": round(along, 1),
+                    "passes at (px)": round(abs(perp), 1),
+                    "% of the white dwarf's light": round(100 * net / wd_flux, 2),
+                }
+            )
+    table = pd.DataFrame(rows_out)
+    print(f"White dwarf in the deep image: {wd_flux:.0f} DN/s inside {radius:g} px after the sky.")
+    print(f"Spike angles of the brightest star: {', '.join(f'{a:.1f}' for a in angles)} deg.")
+    print("Spikes passing within 8 px of the white dwarf:")
+    print(table.to_string(index=False))
+    total = table[table.columns[-1]].sum() if len(table) else 0.0
+    change = spike_variation(stamps, pos, reference, angles)
+    print(
+        f"Total: {total:.2f} % of the white dwarf's light. The spikes' brightness changes by "
+        f"{100 * robust_scatter(change):.1f} % between exposures (measured on the brightest star), "
+        f"so their light in the aperture changes by about "
+        f"{total * robust_scatter(change):.3f} % of the white dwarf's light."
+    )
+    mid = len(stamps["sci"]) // 2
+    cat = rows[rows.stem == sorted(rows.stem.unique())[mid]]
+    d = np.hypot(
+        cat.x_psf - (pos[mid, 0, 0] + stamps["x0"][mid]),
+        cat.y_psf - (pos[mid, 0, 1] + stamps["y0"][mid]),
+    )
+    wd_cat = cat.psf_flux.values[int(np.nanargmin(d))]
+    close = cat[(d > 1) & (d < neighbour_px)].assign(distance=d).sort_values("distance")
+    print(
+        f"\nCatalogued stars within {neighbour_px} px: the nearest is "
+        f"{close.distance.min():.1f} px away (aperture radius {radius:g} px, "
+        f"sky ring {BACKGROUND[0]}-{BACKGROUND[1]} px)."
+    )
+    print(
+        pd.DataFrame(
+            {
+                "distance (px)": close.distance.round(1).values,
+                "F146": ab_mag(close.psf_flux).round(1).values,
+                "flux vs white dwarf (%)": (100 * close.psf_flux / wd_cat).round(1).values,
+            }
+        ).to_string(index=False)
+    )
+    fig, ax = plt.subplots(1, 3, figsize=(18, 5.5), layout="constrained")
+    ax[0].imshow(
+        np.arcsinh((ref - sky) / 1.0),
+        cmap="gray",
+        vmin=-1,
+        vmax=5,
+        extent=(-0.5, ref.shape[1] - 0.5, -0.5, ref.shape[0] - 0.5),
+    )
+    z = 30
+    ax[0].set(
+        xlim=(wd[0] - z, wd[0] + z),
+        ylim=(wd[1] - z, wd[1] + z),
+        title="Deep image around the white dwarf",
+        xlabel="x (pixels)",
+        ylabel="y (pixels)",
+    )
+    for r, style in ((radius, "-"), (BACKGROUND[0], "--"), (BACKGROUND[1], "--")):
+        ax[0].add_patch(plt.Circle(wd, r, fill=False, ec="C0", ls=style))
+    for k, (star, t, perp, cut) in enumerate(drawn):
+        ends = star[:, None] + np.array([np.cos(t), np.sin(t)])[:, None] * np.array([0, 1000])
+        ax[0].plot(*ends, c=f"C{k + 1}", lw=0.8)
+        ax[1].plot(
+            offsets,
+            cut,
+            c=f"C{k + 1}",
+            label=f"star at ({star[0]:.0f}, {star[1]:.0f}), {np.degrees(t):.0f}°",
+        )
+        ax[1].axvline(perp, color=f"C{k + 1}", ls=":", lw=1)
+    ax[1].set(
+        title="Each spike across its ridge, at the white dwarf (dotted: its centre)",
+        xlabel="distance from the ridge (pixels)",
+        ylabel="DN/s above the sky",
+    )
+    if drawn:
+        ax[1].legend(loc="upper right", fontsize=8)
+    ax[2].plot(lc["hours"], 100 * (change - 1), ".", c="k", ms=4)
+    ax[2].set(
+        title="Brightness of the spikes in each exposure",
+        xlabel="hours since the first exposure",
+        ylabel="change from the median (%)",
+    )
+    save(fig, "8_light_in_aperture")
+    return table
+
+
 def white_dwarf(lc, stamps, pos, epsf):
     """The saturated white dwarf four ways: the two catalog fluxes, an aperture that uses every
     recorded pixel, and a PSF fit that skips the pixels marked DO_NOT_USE."""
@@ -1103,3 +1450,46 @@ def white_dwarf(lc, stamps, pos, epsf):
         f"{100 * np.nanmedian(fit_err[:, 0] / fit[:, 0]):.2f} %."
     )
     return curves
+
+
+def without_neighbours(rows, lc, stamps, pos, epsf, radius=4.0, within=25):
+    """Fit and subtract the PSF of every catalogued star within `within` px of the white dwarf,
+    then repeat the white dwarf's aperture photometry. Returns both light curves."""
+    bad = bad_pixels(stamps)
+    phot = PSFPhotometry(
+        epsf,
+        fit_shape=(5, 5),
+        aperture_radius=3,
+        localbkg_estimator=LocalBackground(*BACKGROUND, MMMBackground()),
+    )
+    before, after, sky_change = [], [], []
+    for i, stem in enumerate(lc["stems"]):
+        cat = rows[rows.stem == stem].dropna(subset=["x_psf", "y_psf"])
+        x, y = cat.x_psf.values - stamps["x0"][i], cat.y_psf.values - stamps["y0"][i]
+        d = np.hypot(x - pos[i, 0, 0], y - pos[i, 0, 1])
+        near = (d > 2) & (d < within)
+        image = stamps["sci"][i]
+        cleaned = image
+        if near.any():
+            phot(image, mask=bad[i], init_params=QTable({"x": x[near], "y": y[near]}))
+            cleaned = phot.make_residual_image(image)
+        flux = []
+        for im in (image, cleaned):
+            sky = sky_level(
+                CircularAnnulus(pos[i, 0], *BACKGROUND).to_mask(method="center").get_values(im)
+            )
+            ap = CircularAperture(pos[i, 0], radius)
+            flux.append(aperture_photometry(im, ap)["aperture_sum"][0] - sky * ap.area)
+            sky_change.append(sky)
+        before.append(flux[0])
+        after.append(flux[1])
+    before, after = np.array(before), np.array(after)
+    sky_change = np.array(sky_change).reshape(-1, 2)
+    print(
+        f"Subtracting {within}-px neighbours lowers the sky under the white dwarf by "
+        f"{np.median(sky_change[:, 0] - sky_change[:, 1]):.2f} DN/s per pixel, raising its "
+        f"flux by {100 * np.median(after / before - 1):.2f} %."
+    )
+    for name, f in (("as measured", before), ("neighbours subtracted", after)):
+        print(f"   {name:22s} scatter {100 * robust_scatter(f / np.median(f)):.2f} %")
+    return before, after
