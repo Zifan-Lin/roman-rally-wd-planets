@@ -1,0 +1,1088 @@
+"""Helpers for explore_roman_products.ipynb: Roman's data products and light-curve precision.
+
+Field: Roman program 1018, LMC, 17 November 2026, detector WFI13, 216 F146 exposures of 66 s.
+Target: the saturated DB white dwarf Gaia DR4 4657977695738959104 and the stars around it.
+Every file is read from the public anonymous S3 bucket ``stpubdata``.
+"""
+
+import importlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+import asdf
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+import s3fs
+from astropy.coordinates import SkyCoord
+from astropy.nddata import NDData
+from astropy.stats import sigma_clipped_stats
+from astropy.table import QTable, Table
+from astropy.time import Time
+from matplotlib.colors import ListedColormap
+from matplotlib.lines import Line2D
+from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
+from photutils.background import LocalBackground, MMMBackground
+from photutils.psf import EPSFBuilder, EPSFStars, PSFPhotometry, extract_stars
+from roman_datamodels.dqflags import pixel as PIXEL_FLAGS
+from scipy.ndimage import map_coordinates
+
+ROOT = "stpubdata/roman/public"
+SERIES = ROOT + "/1018/{level}/r0101801003001001{n:03d}_0001_wfi13_f146"
+VISIT = ROOT + "/1018/{level}/r01018_p_v01003001001{n:03d}_082m68x30y41_f146"
+N_SERIES = 216
+EXAMPLE = 109  # exposure 109 of 216, near the middle of the series
+WD = SkyCoord(
+    80.556625, -69.764018, unit="deg"
+)  # Gaia DR4 4657977695738959104 carried to 17 Nov 2026
+PIXEL = 0.11  # arcsec per WFI pixel
+HALF = 182  # stamp half-width in pixels: 365 px = 40 arcsec
+STAR_RADIUS = 150  # stars used lie within this many pixels of the white dwarf
+BACKGROUND = (12, 20)  # sky annulus radii in pixels
+RADII = (1.5, 2.0, 3.0, 4.0, 6.0)  # aperture radii in pixels tried for the light curves
+ISOLATED = 0.5  # arcsec: a star counts as isolated if its nearest catalog neighbour is farther
+CATALOG_COLUMNS = [
+    "label",
+    "x_psf",
+    "y_psf",
+    "x_psf_err",
+    "y_psf_err",
+    "ra_psf",
+    "dec_psf",
+    "psf_flux",
+    "psf_flux_err",
+    "aper_bkg_flux",
+    "aper01_flux",
+    "aper01_flux_err",
+    "aper02_flux",
+    "aper02_flux_err",
+    "aper04_flux",
+    "aper04_flux_err",
+    "aper08_flux",
+    "aper08_flux_err",
+    "segment_flux",
+    "kron_flux",
+    "kron_abmag",
+    "psf_flags",
+    "psf_gof",
+    "image_flags",
+    "warning_flags",
+    "is_extended",
+    "nn_distance",
+    "sharpness",
+    "fwhm",
+]
+DO_NOT_USE = int(PIXEL_FLAGS.DO_NOT_USE)
+SATURATED = int(PIXEL_FLAGS.SATURATED)
+FIGURES = Path("figures")
+CACHE = Path("cache")
+
+
+# ---------------------------------------------------------------- small helpers
+def setup():
+    """Print package versions, set the plotting style and connect to the public Roman bucket."""
+    for name in (
+        "numpy",
+        "pandas",
+        "matplotlib",
+        "astropy",
+        "asdf",
+        "roman_datamodels",
+        "s3fs",
+        "photutils",
+        "pyarrow",
+    ):
+        print(f"{name:17s} {importlib.import_module(name).__version__}")
+    plt.rcParams.update(
+        {
+            "figure.dpi": 110,
+            "font.size": 11,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "legend.frameon": True,
+            "legend.framealpha": 1,
+            "legend.edgecolor": "0.6",
+            "image.origin": "lower",
+        }
+    )
+    FIGURES.mkdir(exist_ok=True)
+    CACHE.mkdir(exist_ok=True)
+    return s3fs.S3FileSystem(anon=True)
+
+
+@contextmanager
+def open_asdf(fs, path):
+    with (
+        fs.open(path, "rb", block_size=4 * 1024**2) as handle,
+        asdf.open(handle, memmap=False) as document,
+    ):
+        yield document["roman"]
+
+
+def save(fig, name):
+    fig.savefig(FIGURES / f"{name}.png", dpi=150, bbox_inches="tight")
+    plt.show()
+
+
+def robust_scatter(values, axis=None):
+    """Standard deviation estimated from the median absolute deviation (insensitive to outliers)."""
+    med = np.nanmedian(values, axis=axis, keepdims=True)
+    return 1.4826 * np.nanmedian(np.abs(values - med), axis=axis)
+
+
+def ab_mag(flux_njy):
+    return 31.4 - 2.5 * np.log10(flux_njy)
+
+
+def stretch(image, lo=5, hi=99.5):
+    finite = image[np.isfinite(image)]
+    return dict(zip(("vmin", "vmax"), np.percentile(finite, (lo, hi)), strict=False))
+
+
+def flag_names(value):
+    return [name for name, bit in PIXEL_FLAGS.__members__.items() if bit and int(value) & int(bit)]
+
+
+# ---------------------------------------------------------------- 1. the archive
+LEVEL_NOTES = {
+    "cal.asdf": "calibrated detector image: count rate, uncertainty and quality flags for every "
+    "pixel",
+    "wcs.asdf": "the mapping between detector pixels and sky coordinates, alone",
+    "preview.png": "quick-look picture",
+    "thumb.png": "small quick-look picture",
+    "coadd.asdf": "one visit resampled onto a fixed sky grid (skycell), from every detector "
+    "that overlaps it",
+    "asn.json": "list of the detector images that went into the coadd",
+    "cat.parquet": "source catalog: positions, PSF and aperture fluxes, flags",
+    "segm.asdf": "segmentation map: which pixels belong to which catalog source",
+}
+
+
+def archive_tour(fs, n=EXAMPLE):
+    """List every public file made from one exposure, level by level."""
+    rows = []
+    for level in ("L1", "L2", "L3", "L4"):
+        if not fs.exists(f"{ROOT}/1018/{level}"):
+            rows.append(
+                dict(
+                    level=level,
+                    file="(not in the public bucket)",
+                    MB=np.nan,
+                    contents="raw up-the-ramp reads",
+                )
+            )
+            continue
+        exposure = Path(SERIES.format(level=level, n=n)).name
+        visit = Path(VISIT.format(level=level, n=n)).name
+        for path in sorted(
+            fs.glob(f"{ROOT}/1018/{level}/{exposure}_*") + fs.glob(f"{ROOT}/1018/{level}/{visit}_*")
+        ):
+            suffix = Path(path).name.split("_")[-1]
+            rows.append(
+                dict(
+                    level=level,
+                    file=Path(path).name,
+                    MB=round(fs.size(path) / 1e6, 2),
+                    contents=LEVEL_NOTES.get(suffix, ""),
+                )
+            )
+    table = pd.DataFrame(rows)
+    detectors = fs.glob(SERIES.format(level="L2", n=n).replace("wfi13", "wfi*") + "_cal.asdf")
+    series = fs.glob(f"{ROOT}/1018/L2/r0101801003001001*_0001_wfi13_f146_cal.asdf")
+    print(
+        f"Exposure {n} was taken by all {len(detectors)} WFI detectors at once; each has its "
+        "own L2 and L4 files. "
+        f"The table lists detector WFI13 only. The series has {len(series)} WFI13 exposures."
+    )
+    with pd.option_context("display.max_colwidth", 95, "display.width", 220):
+        print(table.to_string(index=False))
+    return table
+
+
+# ---------------------------------------------------------------- 2. one exposure
+def read_pattern(fs, n=EXAMPLE):
+    """Draw how the 66 s exposure was read out, from the file's own metadata."""
+    with open_asdf(fs, SERIES.format(level="L2", n=n) + "_cal.asdf") as cal:
+        exposure = {
+            k: cal["meta"]["exposure"][k]
+            for k in (
+                "ma_table_name",
+                "nresultants",
+                "frame_time",
+                "exposure_time",
+                "read_pattern",
+                "start_time",
+                "end_time",
+            )
+        }
+    pattern, frame = (
+        [list(map(int, group)) for group in exposure["read_pattern"]],
+        float(exposure["frame_time"]),
+    )
+    fig, ax = plt.subplots(figsize=(10, 2.2), layout="constrained")
+    last = max(max(g) for g in pattern)
+    ax.scatter(
+        np.arange(1, last + 1) * frame,
+        np.zeros(last),
+        s=30,
+        c="0.85",
+        label="read, not sent to the ground",
+    )
+    for k, group in enumerate(pattern):
+        t = np.array(group) * frame
+        ax.scatter(
+            t,
+            np.zeros(len(t)),
+            s=60,
+            c=f"C{k}",
+            label=f"resultant {k + 1}: mean of {len(group)} read(s)",
+        )
+    ax.set(
+        yticks=[],
+        xlabel="time since the detector reset (s)",
+        ylim=(-1, 1),
+        title=f"Read pattern {exposure['ma_table_name']}: one read every {frame:.2f} s",
+    )
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.15), fontsize=9)
+    save(fig, "2_read_pattern")
+    mid = (Time(exposure["start_time"]).mjd + Time(exposure["end_time"]).mjd) / 2
+    print(
+        f"Exposure time {float(exposure['exposure_time']):.1f} s; start {exposure['start_time']}, "
+        f"end {exposure['end_time']} (UTC); mid-time MJD {mid:.6f}."
+    )
+    return exposure
+
+
+def one_exposure(fs, n=EXAMPLE):
+    """Load the calibrated image of exposure n and show the detector, the white dwarf and the
+    pixel errors."""
+    path = SERIES.format(level="L2", n=n)
+    with open_asdf(fs, path + "_cal.asdf") as cal:
+        x, y = (float(v) for v in cal["meta"]["wcs"].world_to_pixel_values(WD.ra.deg, WD.dec.deg))
+        data = np.asarray(cal["data"], dtype=np.float32)
+        err = np.asarray(cal["err"], dtype=np.float32)
+        dq = np.asarray(cal["dq"])
+        var_poisson = np.asarray(cal["var_poisson"], dtype=np.float32)
+        units = str(getattr(cal["data"], "unit", "DN/s"))
+        photometry = {k: float(v) for k, v in dict(cal["meta"]["photometry"]).items()}
+    x0, y0 = int(round(x)) - HALF, int(round(y)) - HALF
+    box = np.s_[y0 : y0 + 2 * HALF + 1, x0 : x0 + 2 * HALF + 1]
+    ex = dict(
+        n=n,
+        x=x - x0,
+        y=y - y0,
+        x0=x0,
+        y0=y0,
+        sci=data[box].copy(),
+        err=err[box].copy(),
+        dq=dq[box].copy(),
+        var_poisson=var_poisson[box].copy(),
+    )
+
+    binned = np.nanmedian(
+        data[: 4088 // 8 * 8, : 4088 // 8 * 8].reshape(511, 8, 511, 8), axis=(1, 3)
+    )
+    fig, ax = plt.subplots(1, 3, figsize=(15, 5), layout="constrained")
+    ax[0].imshow(binned, cmap="gray", **stretch(binned, 5, 99))
+    ax[0].add_patch(plt.Rectangle((x0 / 8, y0 / 8), 365 / 8, 365 / 8, fill=False, ec="C1", lw=1.5))
+    ax[0].set(
+        title="Detector WFI13, 4088 × 4088 pixels (7.5′ across)", xlabel="x / 8", ylabel="y / 8"
+    )
+    ax[1].imshow(np.log10(np.clip(ex["sci"], 1, None)), cmap="magma")
+    ax[1].plot(ex["x"], ex["y"], "o", ms=18, mfc="none", mec="C0", mew=1.5)
+    ax[1].set(
+        title="40″ around the white dwarf (orange box), log scale",
+        xlabel="x (pixels)",
+        ylabel="y (pixels)",
+    )
+    zoom = np.s_[HALF - 12 : HALF + 13, HALF - 12 : HALF + 13]
+    im = ax[2].imshow(
+        ex["err"][zoom], cmap="viridis", extent=(HALF - 12.5, HALF + 12.5, HALF - 12.5, HALF + 12.5)
+    )
+    ax[2].set(title="Uncertainty of each pixel, 2.7″ zoom", xlabel="x (pixels)")
+    fig.colorbar(im, ax=ax[2], label=units)
+    save(fig, "2_exposure")
+
+    clean = ex["dq"] == 0
+    _, sky, _ = sigma_clipped_stats(ex["sci"][clean], sigma=3)
+    sky_err = np.nanmedian(ex["err"][clean])
+    poisson_share = np.nanmedian(ex["var_poisson"][clean] / ex["err"][clean].astype(float) ** 2)
+    print(
+        f"Units: {units} (detector counts per second; the step that converts to MJy/sr was not "
+        "applied)."
+    )
+    print(
+        f"To convert: 1 DN/s = {photometry['conversion_megajanskys']:.4f} MJy/sr; one pixel covers "
+        f"{photometry['pixel_area']:.3e} sr."
+    )
+    print(f"Sky: {sky:.2f} DN/s per pixel, i.e. {sky * 66.4:.0f} DN collected in the exposure.")
+    print(
+        f"A sky pixel's uncertainty is {sky_err:.3f} DN/s; photon noise makes "
+        f"{100 * poisson_share:.0f} % of its variance, "
+        "read noise the rest."
+    )
+    return ex
+
+
+def flag_maps(ex):
+    """Count the quality flags in the stamp and map the two that matter most near the white
+    dwarf."""
+    dq = ex["dq"]
+    counts = [
+        (name, int(bit), int(np.count_nonzero(dq & int(bit))))
+        for name, bit in PIXEL_FLAGS.__members__.items()
+        if bit
+    ]
+    table = pd.DataFrame(
+        [c for c in counts if c[2] > 0], columns=["flag", "bit value", "pixels in the 40″ stamp"]
+    )
+    print(table.to_string(index=False))
+    zoom = np.s_[HALF - 10 : HALF + 11, HALF - 10 : HALF + 11]
+    q = dq[zoom]
+    code = np.where(q & DO_NOT_USE, 2, np.where(q & SATURATED, 1, 0))
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4.6), layout="constrained")
+    ext = (HALF - 10.5, HALF + 10.5, HALF - 10.5, HALF + 10.5)
+    ax[0].imshow(np.log10(np.clip(ex["sci"][zoom], 1, None)), cmap="magma", extent=ext)
+    ax[0].set(title="White dwarf, 2.3″ zoom (log scale)", xlabel="x (pixels)", ylabel="y (pixels)")
+    ax[1].imshow(
+        code, cmap=ListedColormap(["0.92", "#4c8ccf", "#c0392b"]), vmin=0, vmax=2, extent=ext
+    )
+    ax[1].set(title="Quality flags of the same pixels", xlabel="x (pixels)")
+    ax[1].legend(
+        handles=[
+            Line2D([], [], marker="s", ls="", ms=10, c=c, label=lab)
+            for c, lab in (
+                ("0.92", "no flag"),
+                ("#4c8ccf", "SATURATED, still measured"),
+                ("#c0392b", "DO_NOT_USE"),
+            )
+        ],
+        loc="upper right",
+        fontsize=9,
+    )
+    save(fig, "2_flags")
+    print(
+        f"In the 21 × 21 zoom: {int(((q & SATURATED) > 0).sum())} saturated pixels, "
+        f"{int(((q & DO_NOT_USE) > 0).sum())} marked DO_NOT_USE."
+    )
+    return table
+
+
+# ---------------------------------------------------------------- 3. catalogs and coadds
+def detector_catalog(fs, ex):
+    """Open the catalog Roman made from this one exposure and overlay it on the image."""
+    path = SERIES.format(level="L4", n=ex["n"]) + "_cat.parquet"
+    with fs.open(path, "rb") as handle:
+        pf = pq.ParquetFile(handle)
+        meta = pf.schema_arrow.metadata
+        names = pf.schema_arrow.names
+        cat = pf.read(columns=CATALOG_COLUMNS).to_pandas()
+    radii = np.array(
+        meta[b"source_catalog.aperture_radii.circle_pix"].decode().strip("[]").split(), dtype=float
+    )
+    ee = np.array(meta[b"source_catalog.ee_fractions"].decode().strip("[]").split(), dtype=float)
+    print(f"{len(cat):,} sources on the whole detector; {len(names)} columns per source.")
+    print(
+        "Apertures: radius 0.1, 0.2, 0.4, 0.8, 1.6″ = "
+        + ", ".join(f"{r:.2f}" for r in radii)
+        + " pixels, holding "
+        + ", ".join(f"{100 * e:.0f}" for e in ee)
+        + " % of a star's light."
+    )
+    near = cat[
+        (cat.x_psf - ex["x0"]).between(0, 364) & (cat.y_psf - ex["y0"]).between(0, 364)
+    ].copy()
+    near["mag"] = ab_mag(near.psf_flux)
+    sep = SkyCoord(cat.ra_psf.values, cat.dec_psf.values, unit="deg").separation(WD).arcsec
+    wd = cat.iloc[int(np.nanargmin(sep))]
+    print(
+        f"\nThe white dwarf's row, {np.nanmin(sep):.3f}″ from its Gaia position: PSF flux "
+        f"{wd.psf_flux:,.0f} nJy "
+        f"(F146 = {ab_mag(wd.psf_flux):.2f} AB), 0.4″ aperture flux {wd.aper04_flux:,.0f} nJy."
+    )
+    print(
+        f"  image_flags {int(wd.image_flags)} = {flag_names(wd.image_flags)} (flags of the "
+        "pixels under the source)"
+    )
+    print(f"  psf_flags {int(wd.psf_flags)}, is_extended {bool(wd.is_extended)}")
+    fig, ax = plt.subplots(figsize=(7, 7), layout="constrained")
+    ax.imshow(np.log10(np.clip(ex["sci"], 1, None)), cmap="gray", vmin=0, vmax=2.5)
+    good = near[(near.psf_flags == 0) & (near.image_flags == 0) & (near.mag < 22)]
+    flagged = near[((near.psf_flags != 0) | (near.image_flags != 0)) & (near.mag < 22)]
+    ax.scatter(
+        good.x_psf - ex["x0"],
+        good.y_psf - ex["y0"],
+        s=40,
+        fc="none",
+        ec="C2",
+        label="catalog star, no flags",
+    )
+    ax.scatter(
+        flagged.x_psf - ex["x0"],
+        flagged.y_psf - ex["y0"],
+        s=40,
+        fc="none",
+        ec="C1",
+        label="catalog star with a pixel or fit flag",
+    )
+    ax.plot(
+        wd.x_psf - ex["x0"],
+        wd.y_psf - ex["y0"],
+        "o",
+        ms=22,
+        mfc="none",
+        mec="C0",
+        mew=2,
+        label="the white dwarf",
+    )
+    ax.set(
+        title="Exposure catalog, F146 < 22, on the 40″ stamp",
+        xlabel="x (pixels)",
+        ylabel="y (pixels)",
+    )
+    ax.legend(loc="upper right", fontsize=9)
+    save(fig, "3_catalog")
+    return cat
+
+
+def _coadd_cut(tree, size_arcsec=40):
+    wcs = tree["meta"]["wcs"]
+    step = float(tree["meta"]["wcsinfo"]["pixel_scale"]) * 3600
+    x, y = (float(v) for v in wcs.world_to_pixel_values(WD.ra.deg, WD.dec.deg))
+    h = int(round(size_arcsec / step / 2))
+    x0, y0 = int(round(x)) - h, int(round(y)) - h
+    box = np.s_[y0 : y0 + 2 * h + 1, x0 : x0 + 2 * h + 1]
+    return box, np.array([x - x0, y - y0]), wcs, np.array([x0, y0]), step
+
+
+def coadd_view(fs, n=EXAMPLE):
+    """Show the visit coadd around the white dwarf, its weight map, and what the skycell
+    catalog lists there."""
+    with fs.open(VISIT.format(level="L3", n=n) + "_asn.json", "rb") as handle:
+        asn = json.load(handle)
+    members = [m["expname"] for p in asn["products"] for m in p["members"]]
+    print(
+        f"Coadd of visit {n} on skycell {asn['target']}, built from {len(members)} detector images:"
+    )
+    for m in members:
+        print("   ", m)
+    with open_asdf(fs, VISIT.format(level="L3", n=n) + "_coadd.asdf") as coadd:
+        box, pos, wcs, origin, step = _coadd_cut(coadd)
+        image, weight = np.array(coadd["data"][box]), np.array(coadd["weight"][box])
+        units = str(getattr(coadd["data"], "unit", ""))
+    with fs.open(VISIT.format(level="L4", n=n) + "_cat.parquet", "rb") as handle:
+        sky = pq.read_table(handle, columns=["ra_psf", "dec_psf", "psf_flux"]).to_pandas().dropna()
+    sep = SkyCoord(sky.ra_psf.values, sky.dec_psf.values, unit="deg").separation(WD).arcsec
+    k = int(np.argmin(sep))
+    print(
+        f"Coadd pixels are {step:.3f}″ ({PIXEL / step:.0f} per detector pixel side); units "
+        f"{units or 'not stated'}."
+    )
+    print(
+        f"Skycell catalog: {len(sky):,} sources. The nearest to the white dwarf is "
+        f"{sep[k]:.1f}″ away "
+        f"(F146 {ab_mag(sky.psf_flux.values[k]):.1f}): the white dwarf itself is not listed."
+    )
+    fig, ax = plt.subplots(1, 2, figsize=(12, 5.6), layout="constrained")
+    ax[0].imshow(np.arcsinh(image / np.nanpercentile(image, 99) * 5), cmap="gray")
+    ax[0].plot(*pos, "o", ms=24, mfc="none", mec="C0", mew=1.5)
+    ax[0].set(
+        title="Visit coadd, 40″, white dwarf circled", xlabel=f"x ({step:.3f}″ pixels)", ylabel="y"
+    )
+    h = int(2.5 / step)
+    z = np.s_[int(pos[1]) - h : int(pos[1]) + h + 1, int(pos[0]) - h : int(pos[0]) + h + 1]
+    im = ax[1].imshow(weight[z], cmap="viridis", extent=(-2.5, 2.5, -2.5, 2.5))
+    ax[1].set(title="Coadd weight, 5″ around the white dwarf", xlabel="arcsec", ylabel="arcsec")
+    fig.colorbar(im, ax=ax[1], label="weight (inverse variance)")
+    save(fig, "3_coadd_weight")
+    print(
+        f"Weight at the white dwarf's core: {np.nanmin(weight[z]):.1f}; median over the 40″: "
+        f"{np.nanmedian(weight):.0f}."
+    )
+
+
+def color_image(fs):
+    """F062 / F129 / F146 picture of the field from program 1006 (9-10 November), white dwarf
+    circled."""
+    bands = {}
+    for band, visit in (("f062", "002035"), ("f129", "004035"), ("f146", "007035")):
+        with open_asdf(
+            fs, f"{ROOT}/1006/L3/r01006_p_v01001001{visit}_082m68x30y41_{band}_coadd.asdf"
+        ) as coadd:
+            box, pos, wcs, origin, step = _coadd_cut(coadd)
+            bands[band] = (np.array(coadd["data"][box]), wcs, origin, pos)
+    red, wcs_r, origin_r, pos = bands["f146"]
+    yy, xx = np.indices(red.shape, dtype=float)
+    ra, dec = wcs_r.pixel_to_world_values(xx + origin_r[0], yy + origin_r[1])
+    channels = []
+    for band in ("f146", "f129", "f062"):
+        image, wcs, origin, _ = bands[band]
+        if band != "f146":
+            bx, by = np.asarray(wcs.world_to_pixel_values(ra, dec)) - origin[:, None, None]
+            image = map_coordinates(image, [by, bx], order=1, cval=np.nan)
+        scaled = np.nan_to_num(np.clip(image / np.nanpercentile(image, 99.5), 0, 1))
+        channels.append(np.arcsinh(10 * scaled) / np.arcsinh(10))
+    fig, ax = plt.subplots(figsize=(6.5, 6.5), layout="constrained")
+    ax.imshow(np.stack(channels, axis=-1))
+    ax.plot(*pos, "o", ms=26, mfc="none", mec="w", mew=1.2)
+    ax.set(
+        title="F062 (blue), F129 (green), F146 (red); white dwarf circled",
+        xlabel=f"x ({step:.3f}″ pixels)",
+        ylabel="y",
+    )
+    save(fig, "3_three_color")
+
+
+# ---------------------------------------------------------------- 4. light curves from the catalogs
+def _one_catalog(fs, n):
+    path = SERIES.format(level="L4", n=n) + "_cat.parquet"
+    with fs.open(path, "rb", block_size=4 * 1024**2) as handle:
+        pf = pq.ParquetFile(handle)
+        meta = pf.schema_arrow.metadata
+        cat = pf.read(columns=CATALOG_COLUMNS).to_pandas()
+    d = np.hypot((cat.ra_psf - WD.ra.deg) * np.cos(WD.dec.radian), cat.dec_psf - WD.dec.deg) * 3600
+    wd = cat.iloc[int(np.nanargmin(d))]
+    keep = cat[np.hypot(cat.x_psf - wd.x_psf, cat.y_psf - wd.y_psf) < 200].copy()
+    keep["stem"] = Path(path).name.removesuffix("_cat.parquet")
+    keep["start_time"] = meta[b"roman.meta.exposure.start_time"].decode()
+    keep["end_time"] = meta[b"roman.meta.exposure.end_time"].decode()
+    return keep
+
+
+def read_catalogs(fs, n_exposures=N_SERIES, cache=CACHE / "catalog_rows.parquet"):
+    """Read the exposure catalogs: only the columns needed, only sources within 200 px of the
+    white dwarf."""
+    if Path(cache).exists():
+        rows = pd.read_parquet(cache)
+        if rows.stem.nunique() >= n_exposures:
+            print(f"Using {cache}: {rows.stem.nunique()} exposures.")
+            return rows[rows.stem.isin(sorted(rows.stem.unique())[:n_exposures])]
+    with ThreadPoolExecutor(8) as pool:
+        rows = pd.concat(
+            list(pool.map(lambda n: _one_catalog(fs, n), range(1, n_exposures + 1))),
+            ignore_index=True,
+        )
+    rows.to_parquet(cache)
+    print(
+        f"Read {n_exposures} catalogs; kept {len(rows):,} rows near the white dwarf; saved to "
+        f"{cache}."
+    )
+    return rows
+
+
+def catalog_light_curves(rows):
+    """Choose stars near the white dwarf and line up their catalog measurements exposure by
+    exposure."""
+    stems = sorted(rows.stem.unique())
+    first = rows.groupby("stem")[["start_time", "end_time"]].first().loc[stems]
+    mjd = (Time(list(first.start_time)).mjd + Time(list(first.end_time)).mjd) / 2
+    ref = rows[rows.stem == stems[len(stems) // 2]].dropna(subset=["ra_psf", "dec_psf"])
+    d_wd = SkyCoord(ref.ra_psf.values, ref.dec_psf.values, unit="deg").separation(WD).arcsec
+    wd_row = ref.iloc[int(np.argmin(d_wd))]
+    r = np.hypot(ref.x_psf - wd_row.x_psf, ref.y_psf - wd_row.y_psf)
+    mag = ab_mag(ref.psf_flux)
+    stars = ref[
+        (r < STAR_RADIUS)
+        & (r > 0)
+        & mag.between(18, 22.5)
+        & (ref.psf_flags == 0)
+        & (ref.image_flags == 0)
+        & ~ref.is_extended.astype(bool)
+    ]
+    stars = pd.concat([wd_row.to_frame().T, stars], ignore_index=True)
+    stars["mag"] = ab_mag(stars.psf_flux.astype(float))
+    stars["nn_distance"] = stars.nn_distance.astype(float)
+    stars["is_wd"] = np.arange(len(stars)) == 0
+    target = SkyCoord(
+        stars.ra_psf.astype(float).values, stars.dec_psf.astype(float).values, unit="deg"
+    )
+    cols = [
+        "psf_flux",
+        "psf_flux_err",
+        "aper02_flux",
+        "aper02_flux_err",
+        "aper04_flux",
+        "aper04_flux_err",
+        "aper08_flux",
+        "aper08_flux_err",
+        "x_psf",
+        "y_psf",
+        "image_flags",
+        "psf_flags",
+    ]
+    lc = {c: np.full((len(stems), len(stars)), np.nan) for c in cols}
+    for i, stem in enumerate(stems):
+        t = rows[rows.stem == stem].dropna(subset=["ra_psf", "dec_psf"])
+        idx, sep, _ = target.match_to_catalog_sky(
+            SkyCoord(t.ra_psf.values, t.dec_psf.values, unit="deg")
+        )
+        ok = sep.arcsec < 0.1
+        for c in cols:
+            lc[c][i, ok] = t[c].values[idx[ok]].astype(float)
+    lc.update(stems=stems, mjd=mjd, hours=(mjd - mjd[0]) * 24, stars=stars.reset_index(drop=True))
+    found = np.isfinite(lc["psf_flux"]).mean(axis=0)
+    print(
+        f"{len(stars) - 1} stars of F146 18-22.5 within {STAR_RADIUS * PIXEL:.0f}″ of the white "
+        "dwarf, plus the "
+        f"white dwarf; each is found in a median {100 * np.median(found):.0f} % of the "
+        f"{len(stems)} catalogs."
+    )
+    return lc
+
+
+# ---------------------------------------------------------------- 5. light curves from the images
+def _stamp(fs, n, x_det, y_det, part):
+    """Cut one exposure's box and save it to its own small file. np.array copies the box, so
+    the full 4088 × 4088 arrays (about 200 MB per exposure) are freed once the file closes."""
+    x0, y0 = int(round(x_det)) - HALF, int(round(y_det)) - HALF
+    box = np.s_[y0 : y0 + 2 * HALF + 1, x0 : x0 + 2 * HALF + 1]
+    with open_asdf(fs, SERIES.format(level="L2", n=n) + "_cal.asdf") as cal:
+        sci = np.array(cal["data"][box], dtype=np.float32)
+        err = np.array(cal["err"][box], dtype=np.float32)
+        dq = np.array(cal["dq"][box])
+    np.savez(part, sci=sci, err=err, dq=dq, x0=x0, y0=y0)
+
+
+def cut_stamps(fs, lc, cache=CACHE / "stamps.npz", threads=4):
+    """Keep a 40″ box around the white dwarf from every calibrated image.
+
+    Each exposure is saved to cache/stamps/ as soon as it is cut, so an interrupted run
+    resumes where it stopped. When all are done they are combined into one file.
+    """
+    if Path(cache).exists():
+        s = dict(np.load(cache))
+        if len(s["sci"]) >= len(lc["stems"]):
+            print(f"Using {cache}: {len(s['sci'])} stamps.")
+            return {k: v[: len(lc["stems"])] for k, v in s.items()}
+    parts = Path(cache).with_suffix("")
+    parts.mkdir(parents=True, exist_ok=True)
+    todo = [
+        (int(stem.split("_")[0][-3:]), x, y, parts / f"{stem}.npz")
+        for stem, x, y in zip(lc["stems"], lc["x_psf"][:, 0], lc["y_psf"][:, 0], strict=True)
+    ]
+    todo = [t for t in todo if not t[3].exists()]
+    print(f"{len(lc['stems']) - len(todo)} stamps already cut; cutting {len(todo)}.")
+    with ThreadPoolExecutor(threads) as pool:
+        for k, _ in enumerate(pool.map(lambda a: _stamp(fs, *a), todo)):
+            if (k + 1) % 20 == 0:
+                print(f"  {k + 1} of {len(todo)}", flush=True)
+    files = [dict(np.load(parts / f"{stem}.npz")) for stem in lc["stems"]]
+    s = {k: np.array([f[k] for f in files]) for k in ("sci", "err", "dq", "x0", "y0")}
+    np.savez(cache, **s)
+    for stem in lc["stems"]:
+        (parts / f"{stem}.npz").unlink()
+    parts.rmdir()
+    print(
+        f"Cut {len(files)} stamps of 365 × 365 pixels; saved to {cache} "
+        f"({Path(cache).stat().st_size / 1e6:.0f} MB)."
+    )
+    return s
+
+
+def star_positions(lc, stamps):
+    """Each star's position in each stamp: its catalog position when found, else its usual
+    offset from the white dwarf."""
+    x = lc["x_psf"] - stamps["x0"][:, None]
+    y = lc["y_psf"] - stamps["y0"][:, None]
+    dx = np.nanmedian(x - x[:, :1], axis=0)
+    dy = np.nanmedian(y - y[:, :1], axis=0)
+    x = np.where(np.isfinite(x), x, x[:, :1] + dx)
+    y = np.where(np.isfinite(y), y, y[:, :1] + dy)
+    return np.stack([x, y], axis=-1)
+
+
+def bad_pixels(stamps):
+    """Pixels with no value or marked DO_NOT_USE. Pixels flagged only SATURATED are kept:
+    Roman measured them from the reads taken before they filled."""
+    return (
+        ~np.isfinite(stamps["sci"])
+        | ~np.isfinite(stamps["err"])
+        | ((stamps["dq"] & DO_NOT_USE) > 0)
+    )
+
+
+def aperture_light_curves(stamps, pos, radii=RADII, bad=None):
+    """Sum the light inside circles; sky from a 12-20 px ring. A circle touching a bad pixel
+    gives NaN."""
+    bad = bad_pixels(stamps) if bad is None else bad
+    n, s = pos.shape[:2]
+    flux = np.full((len(radii), n, s), np.nan)
+    err = flux.copy()
+    for i in range(n):
+        image = np.where(bad[i], np.nan, stamps["sci"][i])
+        sky = np.array(
+            [
+                sigma_clipped_stats(
+                    CircularAnnulus(p, *BACKGROUND).to_mask("center").get_values(image), sigma=3
+                )[1]
+                for p in pos[i]
+            ]
+        )
+        clean = np.where(bad[i], 0, stamps["sci"][i])
+        noise = np.where(bad[i], 0, stamps["err"][i])
+        for k, r in enumerate(radii):
+            ap = CircularAperture(pos[i], r)
+            t = aperture_photometry(clean, ap, error=noise)
+            hit = np.array(aperture_photometry(bad[i].astype(float), ap)["aperture_sum"]) > 0
+            flux[k, i] = np.where(hit, np.nan, np.array(t["aperture_sum"]) - sky * ap.area)
+            err[k, i] = np.where(hit, np.nan, np.array(t["aperture_sum_err"]))
+    return flux, err
+
+
+def build_psf(stamps, lc, pos, oversampling=2):
+    """Empirical PSF from bright, isolated catalog stars in every other exposure.
+
+    Oversampling 2 (a model grid twice as fine as the pixels) and no smoothing gave the most
+    precise light curves in our tests; 3 or 4 leave too few star images per grid cell.
+    """
+    stars = lc["stars"]
+    use = np.where(~stars.is_wd & stars.mag.between(18, 20.5) & (stars.nn_distance > ISOLATED))[0]
+    bad = bad_pixels(stamps)
+    cutouts = []
+    for i in range(0, len(stamps["sci"]), 2):
+        _, sky, _ = sigma_clipped_stats(np.where(bad[i], np.nan, stamps["sci"][i]), sigma=3)
+        image = np.where(bad[i], np.nan, stamps["sci"][i] - sky)
+        found = extract_stars(
+            NDData(image), Table({"x": pos[i, use, 0], "y": pos[i, use, 1]}), size=15
+        )
+        cutouts += [c for c in found.all_stars if np.isfinite(c.data).all()]
+    builder = EPSFBuilder(
+        oversampling=oversampling, smoothing_kernel=None, maxiters=15, progress_bar=False
+    )
+    epsf, _ = builder.build_epsf(EPSFStars(cutouts))
+    profile = epsf.data[epsf.data.shape[0] // 2]
+    c = len(profile) // 2
+    fine = np.linspace(-c, c, 40 * c + 1)
+    level = np.interp(fine, np.arange(-c, c + 1), profile / profile.max())
+    fwhm = np.ptp(fine[level >= 0.5]) / oversampling
+    print(
+        f"PSF built from {len(cutouts)} images of {len(use)} stars. "
+        f"Full width at half maximum: {fwhm:.2f} pixels = {fwhm * PIXEL:.2f}″."
+    )
+    half = epsf.data.shape[0] / oversampling / 2
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4.4), layout="constrained")
+    ax[0].imshow(
+        np.log10(np.clip(epsf.data / epsf.data.max(), 1e-4, None)),
+        cmap="magma",
+        extent=(-half, half, -half, half),
+    )
+    ax[0].set(title="Empirical PSF (log scale)", xlabel="detector pixels", ylabel="detector pixels")
+    ax[1].plot((np.arange(len(profile)) - c) / oversampling, profile / profile.max(), "k.-")
+    ax[1].axvspan(-0.5, 0.5, color="0.88", label="one detector pixel")
+    ax[1].axhline(0.5, color="0.6", lw=0.8, ls="--")
+    ax[1].set(
+        title="Cut through the centre",
+        xlabel="detector pixels",
+        ylabel="relative brightness",
+        xlim=(-4, 4),
+    )
+    ax[1].legend(loc="upper right")
+    save(fig, "5_psf")
+    return epsf
+
+
+def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5):
+    """Fit the PSF to every star in every exposure: flux and position free, bad pixels skipped."""
+    bad = bad_pixels(stamps) if bad is None else bad
+    phot = PSFPhotometry(
+        epsf,
+        fit_shape=(fit_size, fit_size),
+        aperture_radius=3,
+        localbkg_estimator=LocalBackground(*BACKGROUND, MMMBackground()),
+    )
+    n, s = pos.shape[:2]
+    out = np.full((n, s, 2), np.nan)
+    for i in range(n):
+        t = phot(
+            stamps["sci"][i],
+            mask=bad[i],
+            error=stamps["err"][i],
+            init_params=QTable({"x": pos[i, :, 0], "y": pos[i, :, 1]}),
+        )
+        out[i] = np.c_[t["flux_fit"], t["flux_err"]]
+    return out[..., 0], out[..., 1]
+
+
+# ------------------------------------------------- 6. which light curve is most precise?
+def precision_table(lc, methods):
+    """Robust scatter of every star's normalised light curve for each method, with the noise
+    the errors predict."""
+    stars = lc["stars"]
+    rows = []
+    for s in np.where(~stars.is_wd)[0]:
+        row = dict(mag=stars.mag[s])
+        for name, (flux, err) in methods.items():
+            f = flux[:, s]
+            if np.isfinite(f).sum() < 0.5 * len(f):
+                continue
+            row[name] = robust_scatter(f / np.nanmedian(f))
+            row[name + " predicted"] = np.nanmedian(err[:, s] / f)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def precision_plot(table, show, title, name, bins=(18, 19, 20, 21, 22, 22.5)):
+    """Median scatter per magnitude bin for the chosen methods; dotted line: noise predicted by
+    the error array."""
+    fig, ax = plt.subplots(figsize=(8.5, 5.2), layout="constrained")
+    centers = 0.5 * (np.array(bins[1:]) + np.array(bins[:-1]))
+    summary = {}
+    for k, m in enumerate(show):
+        ax.scatter(table.mag, 100 * table[m], s=8, color=f"C{k}", alpha=0.25)
+        med = [
+            np.nanmedian(table[m][table.mag.between(a, b)])
+            for a, b in zip(bins[:-1], bins[1:], strict=False)
+        ]
+        ax.plot(centers, 100 * np.array(med), "o-", color=f"C{k}", lw=2, label=m)
+        summary[m] = med
+    pred = [
+        np.nanmedian(table[show[0] + " predicted"][table.mag.between(a, b)])
+        for a, b in zip(bins[:-1], bins[1:], strict=False)
+    ]
+    ax.plot(
+        centers,
+        100 * np.array(pred),
+        "k:",
+        lw=2,
+        label=f"predicted from the error array ({show[0]})",
+    )
+    ax.set(
+        yscale="log",
+        ylim=(0.15, 15),
+        xlabel="F146 (AB mag)",
+        ylabel="scatter per 66 s exposure (%)",
+        title=title,
+    )
+    ax.legend(loc="upper left", fontsize=9)
+    save(fig, name)
+    out = (
+        pd.DataFrame(
+            summary, index=[f"{a}-{b}" for a, b in zip(bins[:-1], bins[1:], strict=False)]
+        ).T
+        * 100
+    )
+    out.loc["predicted"] = 100 * np.array(pred)
+    print("Median scatter per exposure (%), by F146 magnitude:")
+    print(out.round(2).to_string())
+    return out
+
+
+def ensemble_check(lc, flux):
+    """Divide each star by the median of the other stars, exposure by exposure. Does the
+    scatter drop?"""
+    stars = lc["stars"]
+    comps = np.where(~stars.is_wd & stars.mag.between(18.5, 21))[0]
+    rel = flux / np.nanmedian(flux, axis=0)
+    before, after = [], []
+    for s in comps:
+        others = np.nanmedian(rel[:, comps[comps != s]], axis=1)
+        before.append(robust_scatter(rel[:, s]))
+        after.append(robust_scatter(rel[:, s] / others))
+    common = np.nanmedian(rel[:, comps], axis=1)
+    print(
+        f"Change shared by all {len(comps)} stars of F146 18.5-21, exposure to exposure: "
+        f"{100 * robust_scatter(common):.2f} %."
+    )
+    print(
+        f"Median scatter of those stars: {100 * np.median(before):.2f} % alone, "
+        f"{100 * np.median(after):.2f} % after dividing by the other stars."
+    )
+
+
+def example_light_curves(lc, methods, mag=19.5):
+    """One isolated star's light curve from each method."""
+    stars = lc["stars"]
+    cand = stars[~stars.is_wd & (stars.nn_distance > ISOLATED)]
+    s = int((cand.mag - mag).abs().idxmin())
+    fig, ax = plt.subplots(
+        len(methods),
+        1,
+        figsize=(10, 1.9 * len(methods)),
+        sharex=True,
+        sharey=True,
+        layout="constrained",
+    )
+    for a, (name, (flux, _)) in zip(ax, methods.items(), strict=False):
+        f = 100 * (flux[:, s] / np.nanmedian(flux[:, s]) - 1)
+        a.plot(lc["hours"], f, ".", ms=4, c="k")
+        a.axhline(0, c="0.6", lw=0.8)
+        a.text(
+            0.01,
+            0.82,
+            f"{name}: scatter {robust_scatter(f):.2f} %",
+            transform=a.transAxes,
+            fontsize=10,
+            bbox=dict(fc="w", ec="0.7"),
+        )
+    ax[0].set(
+        ylim=(-5, 5), title=f"One star, F146 = {stars.mag[s]:.2f}, {len(lc['hours'])} exposures"
+    )
+    ax[-1].set_xlabel("hours since the first exposure, 17 November 2026")
+    fig.supylabel("brightness − median (%)")
+    save(fig, "6_example_star")
+
+
+# ---------------------------------------------------------------- 7. why
+def psf_changes(lc, ap_flux, pos, stamps):
+    """Track the PSF's sharpness and the pointing through the series, and the error pattern
+    inside a pixel."""
+    stars = lc["stars"]
+    good = np.where(~stars.is_wd & stars.mag.between(18, 20.5) & (stars.nn_distance > ISOLATED))[0]
+    small, big = ap_flux[RADII.index(1.5)], ap_flux[RADII.index(4.0)]
+    sharp = np.nanmedian(small[:, good] / big[:, good], axis=1)
+    fig, ax = plt.subplots(1, 3, figsize=(15.5, 4.3), layout="constrained")
+    ax[0].plot(lc["hours"], 100 * sharp, ".", c="k", ms=4)
+    ax[0].set(
+        xlabel="hours since the first exposure",
+        ylabel="light within 1.5 px ÷ within 4 px (%)",
+        title="The PSF's sharpness changes",
+    )
+    det_x, det_y = pos[:, 0, 0] + stamps["x0"], pos[:, 0, 1] + stamps["y0"]
+    sc = ax[1].scatter(det_x - det_x[0], det_y - det_y[0], c=lc["hours"], s=10, cmap="viridis")
+    fig.colorbar(sc, ax=ax[1], label="hours")
+    ax[1].set(
+        xlabel="Δx (pixels)",
+        ylabel="Δy (pixels)",
+        title="Where the white dwarf fell on the detector",
+    )
+    R, FX, FY = [], [], []
+    for s in good:
+        rel = small[:, s] / np.nanmedian(small[:, s]) - 1
+        ok = np.isfinite(rel) & (np.abs(rel) < 4 * robust_scatter(rel))
+        R.append(rel[ok])
+        FX.append((pos[ok, s, 0] + stamps["x0"][ok] + 0.5) % 1)
+        FY.append((pos[ok, s, 1] + stamps["y0"][ok] + 0.5) % 1)
+    R, FX, FY = map(np.concatenate, (R, FX, FY))
+    grid = np.array(
+        [
+            [
+                100
+                * np.mean(
+                    R[
+                        (np.minimum((FY * 4).astype(int), 3) == i)
+                        & (np.minimum((FX * 4).astype(int), 3) == j)
+                    ]
+                )
+                for j in range(4)
+            ]
+            for i in range(4)
+        ]
+    )
+    im = ax[2].imshow(grid, cmap="RdBu_r", vmin=-1, vmax=1, extent=(0, 1, 0, 1))
+    ax[2].set(
+        title="1.5-px aperture: mean error by where the\nstar's centre falls inside a pixel",
+        xlabel="x within the pixel (0 = left edge)",
+        ylabel="y within the pixel",
+    )
+    fig.colorbar(im, ax=ax[2], label="mean brightness error (%)")
+    save(fig, "7_psf_changes")
+    print(
+        f"Sharpness ranges {100 * np.nanmin(sharp):.1f}-{100 * np.nanmax(sharp):.1f} %, scatter "
+        f"{100 * robust_scatter(sharp / np.nanmedian(sharp)):.1f} % between exposures."
+    )
+    print(
+        f"Pointing: the white dwarf moved over {np.ptp(det_x):.0f} × {np.ptp(det_y):.0f} pixels "
+        "during the series."
+    )
+    print(
+        f"Inside-pixel pattern for the 1.5-px aperture: {np.nanmin(grid):+.2f} to "
+        f"{np.nanmax(grid):+.2f} %."
+    )
+
+
+def sky_noise(stamps, radius=3.0, n=150):
+    """Measure the noise in apertures on empty sky and compare it with the error array's
+    prediction."""
+    bad = bad_pixels(stamps)
+    med = np.nanmedian(stamps["sci"], axis=0)
+    anybad = bad.any(axis=0)
+    rng = np.random.default_rng(1)
+    spots = []
+    for x, y in rng.uniform(30, 335, size=(5000, 2)):
+        b = np.s_[int(y) - 6 : int(y) + 7, int(x) - 6 : int(x) + 7]
+        if not anybad[b].any() and med[b].max() < np.nanpercentile(med, 90):
+            spots.append((x, y))
+        if len(spots) == n:
+            break
+    spots = np.array(spots)
+    F = np.zeros((len(stamps["sci"]), len(spots)))
+    E = F.copy()
+    for i in range(len(F)):
+        _, sky, _ = sigma_clipped_stats(np.where(bad[i], np.nan, stamps["sci"][i]), sigma=3)
+        t = aperture_photometry(
+            stamps["sci"][i] - sky, CircularAperture(spots, radius), error=stamps["err"][i]
+        )
+        F[i], E[i] = t["aperture_sum"], t["aperture_sum_err"]
+    measured, predicted = np.median(robust_scatter(F, axis=0)), np.median(E)
+    print(
+        f"Empty sky, {radius:.0f}-pixel apertures at {len(spots)} spots: measured scatter "
+        f"{measured:.2f} DN/s, "
+        f"predicted {predicted:.2f} DN/s: {measured / predicted:.1f} times the prediction."
+    )
+    return measured / predicted
+
+
+# ---------------------------------------------------------------- 8. the white dwarf
+def white_dwarf(lc, stamps, pos, epsf):
+    """The saturated white dwarf four ways: the two catalog fluxes, an aperture that uses every
+    recorded pixel, and a PSF fit that skips the pixels marked DO_NOT_USE."""
+    near = np.s_[:, HALF - 3 : HALF + 4, HALF - 3 : HALF + 4]
+    flagged = ((stamps["dq"][near] & DO_NOT_USE) > 0).reshape(len(stamps["dq"]), -1).any(axis=1)
+    no_value = ~np.isfinite(stamps["sci"]) | ~np.isfinite(stamps["err"])
+    ap, _ = aperture_light_curves(stamps, pos[:, :1], radii=(4.0,), bad=no_value)
+    fit, fit_err = psf_light_curves(stamps, pos[:, :1], epsf, fit_size=9)
+    curves = {
+        "Roman catalog, PSF flux": lc["psf_flux"][:, 0],
+        "Roman catalog, 0.4″ aperture": lc["aper04_flux"][:, 0],
+        "4-px aperture, every recorded pixel used": ap[0, :, 0],
+        "PSF fit, DO_NOT_USE pixels skipped": fit[:, 0],
+    }
+    fig, ax = plt.subplots(
+        len(curves), 1, figsize=(10, 8), sharex=True, sharey=True, layout="constrained"
+    )
+    for a, (name, f) in zip(ax, curves.items(), strict=False):
+        rel = 100 * (f / np.nanmedian(f) - 1)
+        a.plot(
+            lc["hours"][~flagged],
+            rel[~flagged],
+            ".",
+            c="k",
+            ms=4,
+            label="no DO_NOT_USE pixel within 3 px",
+        )
+        a.plot(
+            lc["hours"][flagged],
+            rel[flagged],
+            ".",
+            c="C3",
+            ms=5,
+            label="DO_NOT_USE pixel within 3 px",
+        )
+        a.axhline(0, c="0.6", lw=0.8)
+        a.text(
+            0.01,
+            0.08,
+            f"{name}: scatter {robust_scatter(rel):.2f} %, lowest point {np.nanmin(rel):+.1f} %",
+            transform=a.transAxes,
+            fontsize=10,
+            bbox=dict(fc="w", ec="0.7"),
+        )
+    ax[0].legend(loc="upper right", fontsize=9)
+    ax[0].set(
+        ylim=(-12, 6), title=f"The white dwarf (F146 = {lc['stars'].mag[0]:.2f}, core saturated)"
+    )
+    ax[-1].set_xlabel("hours since the first exposure, 17 November 2026")
+    fig.supylabel("brightness − median (%)")
+    save(fig, "8_white_dwarf")
+    print(
+        f"{flagged.sum()} of {len(flagged)} exposures have a DO_NOT_USE pixel within 3 px of "
+        "the white dwarf."
+    )
+    print(
+        "Noise predicted for the PSF fit from the error array: "
+        f"{100 * np.nanmedian(fit_err[:, 0] / fit[:, 0]):.2f} %."
+    )
+    return curves

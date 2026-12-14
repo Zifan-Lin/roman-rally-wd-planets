@@ -23,6 +23,10 @@ deliberately weak starting solution. Your job is to write a better one.
 
 The notebooks are independent; start with any of them. Notebook 1 is the main planet hunt.
 
+The folder [`roman_data_products/`](roman_data_products/) holds a separate, longer notebook,
+not a Rally challenge: a tour of Roman's data products and a comparison of ways to get the most
+precise light curve from the calibrated images. It runs on the Roman Research Nexus.
+
 ## Getting started
 
 You need Python 3 with numpy, pandas, matplotlib and astropy. The notebooks have been

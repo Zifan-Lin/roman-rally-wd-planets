@@ -2,3 +2,5 @@ my_white_dwarf_light_curve.csv
 .ipynb_checkpoints/
 __pycache__/
 .DS_Store
+roman_data_products/cache/
+roman_data_products/figures/
