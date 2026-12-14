@@ -6,6 +6,7 @@ Every file is read from the public anonymous S3 bucket ``stpubdata``.
 """
 
 import importlib
+import inspect
 import json
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +30,7 @@ from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photo
 from photutils.background import LocalBackground, MMMBackground
 from photutils.psf import EPSFBuilder, EPSFStars, PSFPhotometry, extract_stars
 from roman_datamodels.dqflags import pixel as PIXEL_FLAGS
-from scipy.ndimage import gaussian_filter, map_coordinates, maximum_filter
+from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates, maximum_filter
 from scipy.signal import find_peaks
 
 ROOT = "stpubdata/roman/public"
@@ -45,6 +46,7 @@ HALF = 182  # stamp half-width in pixels: 365 px = 40 arcsec
 STAR_RADIUS = 150  # stars used lie within this many pixels of the white dwarf
 BACKGROUND = (12, 20)  # sky annulus radii in pixels
 RADII = (1.5, 2.0, 3.0, 4.0, 6.0)  # aperture radii in pixels tried for the light curves
+ROMAN_RADII = (1.83, 3.67, 7.34)  # the catalog's 0.2, 0.4, 0.8″ apertures, in pixels (metadata)
 ISOLATED = 0.5  # arcsec: a star counts as isolated if its nearest catalog neighbour is farther
 CATALOG_COLUMNS = [
     "label",
@@ -130,9 +132,12 @@ def save(fig, name):
 
 
 def robust_scatter(values, axis=None):
-    """Standard deviation estimated from the median absolute deviation (insensitive to outliers)."""
-    med = np.nanmedian(values, axis=axis, keepdims=True)
-    return 1.4826 * np.nanmedian(np.abs(values - med), axis=axis)
+    """Standard deviation estimated from the median absolute deviation (insensitive to outliers).
+    Pixels with no value at all give NaN without a warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(values, axis=axis, keepdims=True)
+        return 1.4826 * np.nanmedian(np.abs(values - med), axis=axis)
 
 
 def sky_level(values):
@@ -159,6 +164,36 @@ def stretch(image, lo=5, hi=99.5):
 
 def flag_names(value):
     return [name for name, bit in PIXEL_FLAGS.__members__.items() if bit and int(value) & int(bit)]
+
+
+def flag_counts(dq):
+    """Number of pixels carrying each flag."""
+    return {
+        name: int(np.count_nonzero(dq & int(bit)))
+        for name, bit in PIXEL_FLAGS.__members__.items()
+        if bit
+    }
+
+
+def bad_aperture_chance(dq, radius=3):
+    """Share of positions where a circle of this radius (centred on a pixel) holds a DO_NOT_USE
+    pixel: the DO_NOT_USE mask grown by a disk of that radius."""
+    r = int(np.ceil(radius))
+    yy, xx = np.mgrid[-r : r + 1, -r : r + 1]
+    return float(binary_dilation((dq & DO_NOT_USE) > 0, np.hypot(xx, yy) <= radius).mean())
+
+
+def psf_photometry(epsf, fit_size):
+    """photutils PSF photometry with the sky from the 12-20 px ring. photutils 3 renamed
+    `localbkg_estimator` to `local_bkg_estimator`; use whichever this version has."""
+    params = inspect.signature(PSFPhotometry).parameters
+    key = "local_bkg_estimator" if "local_bkg_estimator" in params else "localbkg_estimator"
+    return PSFPhotometry(
+        epsf,
+        fit_shape=(fit_size, fit_size),
+        aperture_radius=3,
+        **{key: LocalBackground(*BACKGROUND, bkg_estimator=MMMBackground())},
+    )
 
 
 # ---------------------------------------------------------------- 1. the archive
@@ -295,6 +330,11 @@ def one_exposure(fs, n=EXAMPLE):
         err=err[box].copy(),
         dq=dq[box].copy(),
         var_poisson=var_poisson[box].copy(),
+        # whole-detector summaries, kept as plain numbers so the full arrays can be freed. L2
+        # images are already trimmed of the 4-pixel reference border (4096 -> 4088 pixels).
+        detector_pixels=dq.size,
+        detector_flags=flag_counts(dq),
+        detector_bad_aperture=bad_aperture_chance(dq),
     )
 
     binned = quiet_nanmedian(
@@ -346,15 +386,31 @@ def flag_maps(ex):
     """Count the quality flags in the stamp and map the two that matter most near the white
     dwarf."""
     dq = ex["dq"]
-    counts = [
-        (name, int(bit), int(np.count_nonzero(dq & int(bit))))
-        for name, bit in PIXEL_FLAGS.__members__.items()
-        if bit
-    ]
+    stamp, detector = flag_counts(dq), ex["detector_flags"]
     table = pd.DataFrame(
-        [c for c in counts if c[2] > 0], columns=["flag", "bit value", "pixels in the 40″ stamp"]
+        [
+            (
+                name,
+                int(PIXEL_FLAGS[name]),
+                n,
+                100 * n / dq.size,
+                100 * detector[name] / ex["detector_pixels"],
+            )
+            for name, n in stamp.items()
+            if n > 0 or detector[name] > 0
+        ],
+        columns=["flag", "bit value", "pixels in the 40″ stamp", "% of stamp", "% of detector"],
     )
-    print(table.to_string(index=False))
+    print(
+        f"The stamp has {dq.shape[0]} × {dq.shape[1]} = {dq.size:,} pixels; the whole detector "
+        f"{ex['detector_pixels']:,}."
+    )
+    print(table.round(3).to_string(index=False))
+    print(
+        "Chance that a 3-pixel-radius aperture placed at random holds a DO_NOT_USE pixel: "
+        f"{100 * bad_aperture_chance(dq):.1f} % in the stamp, "
+        f"{100 * ex['detector_bad_aperture']:.1f} % on the whole detector."
+    )
     zoom = np.s_[HALF - 10 : HALF + 11, HALF - 10 : HALF + 11]
     q = dq[zoom]
     code = np.where(q & DO_NOT_USE, 2, np.where(q & SATURATED, 1, 0))
@@ -386,8 +442,35 @@ def flag_maps(ex):
     return table
 
 
+# Kinds of flagged pixel, in order of priority: a pixel takes the first kind it matches.
+# The first five are DO_NOT_USE (permanent detector defects), the last three are not.
+BAD_PIXEL_KINDS = (
+    ("dead", "DEAD", "black"),
+    ("hot or warm", "HOT|WARM", "#d62728"),
+    ("telegraph", "TELEGRAPH", "#ff7f0e"),
+    ("low QE or no linearity correction", "LOW_QE|NO_LIN_CORR", "#9467bd"),
+    ("other bad pixel", "", "#8c564b"),
+    ("saturated, still measured", "SATURATED", "#1f77b4"),
+    ("cosmic-ray jump (JUMP_DET)", "JUMP_DET", "#17becf"),
+    ("other flag", "", "#bcbd22"),
+)
+
+
+def bad_pixel_kinds(dq):
+    """Kind of each pixel: index into BAD_PIXEL_KINDS, or -1 for a pixel with no flag."""
+    kind = np.full(dq.shape, -1)
+    dnu = (dq & DO_NOT_USE) > 0
+    for k, (_, names, _) in enumerate(BAD_PIXEL_KINDS):
+        group = dnu if k < 5 else ~dnu & (dq > 0)
+        if names:  # "other bad pixel" and "other flag" take whatever is left in their group
+            group = group & ((dq & sum(int(PIXEL_FLAGS[n]) for n in names.split("|"))) > 0)
+        kind[(kind < 0) & group] = k
+    return kind
+
+
 def bad_pixel_census(ex, radius=10):
-    """List the DO_NOT_USE pixels near the white dwarf with every flag each one carries."""
+    """List the DO_NOT_USE pixels near the white dwarf with every flag each one carries, and map
+    every flagged pixel of the stamp by kind."""
     yy, xx = np.nonzero(ex["dq"] & DO_NOT_USE)
     d = np.hypot(xx - ex["x"], yy - ex["y"])
     near = d <= radius
@@ -404,6 +487,51 @@ def bad_pixel_census(ex, radius=10):
         f"{ex['n']}, grouped by the flags they carry:"
     )
     print(table.groupby("flags").size().rename("pixels").to_string())
+
+    kind = bad_pixel_kinds(ex["dq"])
+    colors = [c for _, _, c in BAD_PIXEL_KINDS]
+    fig, ax = plt.subplots(1, 2, figsize=(16, 6.8), layout="constrained")
+    ax[0].imshow(np.log10(np.clip(ex["sci"], 1, None)), cmap="gray_r", vmin=0, vmax=3, alpha=0.35)
+    handles = []
+    for k, (label, _, color) in enumerate(BAD_PIXEL_KINDS):
+        yy, xx = np.nonzero(kind == k)
+        ax[0].scatter(xx, yy, s=4 if k < 5 else 2, color=color, marker="s", lw=0)
+        handles.append(
+            Line2D([], [], marker="s", ls="", ms=8, c=color, label=f"{label}: {len(xx)}")
+        )
+    ax[0].plot(ex["x"], ex["y"], "o", ms=18, mfc="none", mec="k", mew=1.2)
+    ax[0].set(
+        title="Flagged pixels in the 40″ stamp (white dwarf circled)",
+        xlabel="x (pixels)",
+        ylabel="y (pixels)",
+        xlim=(-0.5, 364.5),
+        ylim=(-0.5, 364.5),
+    )
+    h = 20
+    cx, cy = int(round(ex["x"])), int(round(ex["y"]))
+    ax[1].imshow(
+        kind[cy - h : cy + h + 1, cx - h : cx + h + 1],
+        cmap=ListedColormap(["0.93", *colors]),
+        vmin=-1.5,
+        vmax=len(colors) - 0.5,
+        extent=(cx - h - 0.5, cx + h + 0.5, cy - h - 0.5, cy + h + 0.5),
+    )
+    for r, style in ((4, "-"), (BACKGROUND[0], "--"), (BACKGROUND[1], "--")):
+        ax[1].add_patch(plt.Circle((ex["x"], ex["y"]), r, fill=False, ec="k", ls=style, lw=1.2))
+    ax[1].set(
+        title="41 × 41 pixels around the white dwarf:\n4-px aperture and 12-20 px sky ring",
+        xlabel="x (pixels)",
+    )
+    fig.legend(
+        handles=[
+            Line2D([], [], marker="s", ls="", ms=8, c="0.93", mec="0.6", label="no flag"),
+            *handles,
+        ],
+        title="Pixels in the stamp\n(the first five kinds\nare DO_NOT_USE)",
+        loc="outside right upper",
+        fontsize=9,
+    )
+    save(fig, "2_bad_pixel_types")
     return table
 
 
@@ -766,6 +894,10 @@ def aperture_light_curves(stamps, pos, radii=RADII, bad=None):
             hit = np.array(aperture_photometry(bad[i].astype(float), ap)["aperture_sum"]) > 0
             flux[k, i] = np.where(hit, np.nan, np.array(t["aperture_sum"]) - sky * ap.area)
             err[k, i] = np.where(hit, np.nan, np.array(t["aperture_sum_err"]))
+    if s > 1:  # star 0 is the white dwarf; the rest are the comparison stars
+        print("Comparison-star measurements lost because the aperture touches a DO_NOT_USE pixel:")
+        for k, r in enumerate(radii):
+            print(f"   r = {r:g} px: {100 * np.isnan(flux[k, :, 1:]).mean():.1f} %")
     return flux, err
 
 
@@ -827,12 +959,7 @@ def build_psf(stamps, lc, pos, oversampling=2):
 def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5):
     """Fit the PSF to every star in every exposure: flux and position free, bad pixels skipped."""
     bad = bad_pixels(stamps) if bad is None else bad
-    phot = PSFPhotometry(
-        epsf,
-        fit_shape=(fit_size, fit_size),
-        aperture_radius=3,
-        localbkg_estimator=LocalBackground(*BACKGROUND, MMMBackground()),
-    )
+    phot = psf_photometry(epsf, fit_size)
     n, s = pos.shape[:2]
     out = np.full((n, s, 2), np.nan)
     for i in range(n):
@@ -865,48 +992,52 @@ def precision_table(lc, methods):
 
 
 def precision_plot(table, show, title, name, bins=(18, 19, 20, 21, 22, 22.5)):
-    """Median scatter per magnitude bin for the chosen methods; dotted line: noise predicted by
-    the error array."""
-    fig, ax = plt.subplots(figsize=(8.5, 5.2), layout="constrained")
+    """Left: median scatter per magnitude bin for the chosen methods; dotted line: noise predicted
+    by the error array. Right: for each method, the median over stars of measured scatter divided
+    by that method's own predicted scatter."""
+    fig, ax = plt.subplots(1, 2, figsize=(15, 5.4), layout="constrained", width_ratios=(1.2, 1))
     centers = 0.5 * (np.array(bins[1:]) + np.array(bins[:-1]))
-    summary = {}
+    in_bin = [table.mag.between(a, b) for a, b in zip(bins[:-1], bins[1:], strict=True)]
+    summary, ratios = {}, {}
     for k, m in enumerate(show):
-        ax.scatter(table.mag, 100 * table[m], s=8, color=f"C{k}", alpha=0.25)
-        med = [
-            np.nanmedian(table[m][table.mag.between(a, b)])
-            for a, b in zip(bins[:-1], bins[1:], strict=False)
-        ]
-        ax.plot(centers, 100 * np.array(med), "o-", color=f"C{k}", lw=2, label=m)
+        ax[0].scatter(table.mag, 100 * table[m], s=8, color=f"C{k}", alpha=0.25)
+        med = [np.nanmedian(table[m][b]) for b in in_bin]
+        ax[0].plot(centers, 100 * np.array(med), "o-", color=f"C{k}", lw=2, label=m)
         summary[m] = med
-    pred = [
-        np.nanmedian(table[show[0] + " predicted"][table.mag.between(a, b)])
-        for a, b in zip(bins[:-1], bins[1:], strict=False)
-    ]
-    ax.plot(
+        ratio = table[m] / table[m + " predicted"]
+        ratios[m] = [np.nanmedian(ratio[b]) for b in in_bin]
+        ax[1].plot(centers, ratios[m], "o-", color=f"C{k}", lw=2)
+    pred = [np.nanmedian(table[show[0] + " predicted"][b]) for b in in_bin]
+    ax[0].plot(
         centers,
         100 * np.array(pred),
         "k:",
         lw=2,
         label=f"predicted from the error array ({show[0]})",
     )
-    ax.set(
+    ax[0].set(
         yscale="log",
         ylim=(0.15, 15),
         xlabel="F146 (AB mag)",
         ylabel="scatter per 66 s exposure (%)",
         title=title,
     )
-    ax.legend(loc="upper left", fontsize=9)
-    save(fig, name)
-    out = (
-        pd.DataFrame(
-            summary, index=[f"{a}-{b}" for a, b in zip(bins[:-1], bins[1:], strict=False)]
-        ).T
-        * 100
+    ax[0].legend(loc="upper left", fontsize=9)
+    ax[1].axhline(1, color="k", ls=":", lw=2)
+    ax[1].set(
+        ylim=(0, max(4.0, 1.1 * np.nanmax(list(ratios.values())))),
+        xlabel="F146 (AB mag)",
+        ylabel="measured ÷ predicted scatter",
+        title="How far each method sits above its own prediction",
     )
+    save(fig, name)
+    index = [f"{a}-{b}" for a, b in zip(bins[:-1], bins[1:], strict=True)]
+    out = pd.DataFrame(summary, index=index).T * 100
     out.loc["predicted"] = 100 * np.array(pred)
     print("Median scatter per exposure (%), by F146 magnitude:")
     print(out.round(2).to_string())
+    print("\nMedian of measured ÷ predicted scatter (each method against its own error array):")
+    print(pd.DataFrame(ratios, index=index).T.round(2).to_string())
     return out
 
 
@@ -966,6 +1097,168 @@ def example_light_curves(lc, methods, mag=19.5):
 
 
 # ---------------------------------------------------------------- 7. why
+def median_image(stamps):
+    """Median of all stamps, pixel by pixel, with bad pixels left out. The stamps follow the
+    white dwarf to the nearest pixel, so this is a deep image of the static field. A pixel that
+    is bad in every exposure stays NaN."""
+    return quiet_nanmedian(np.where(bad_pixels(stamps), np.nan, stamps["sci"]), axis=0)
+
+
+def aperture_budget(stamps, pos, lc, epsf, mag=20.0, half=20):
+    """Split the light inside each aperture, ours and Roman's catalog apertures, into the star's
+    own light, sky, and everything else, on the median image. Done for the white dwarf and for
+    the isolated star closest to F146 = `mag`.
+
+    The star's own light is the ePSF of section 5, placed and scaled by a PSF fit to the median
+    image. Sky is the ring's level times the aperture's area. Everything else (neighbours,
+    spikes, and the star's own light beyond the model's edge) is what remains.
+    """
+    image = median_image(stamps)
+    never = np.isnan(image)  # DO_NOT_USE in every exposure
+    stars = lc["stars"]
+    cand = stars[~stars.is_wd & (stars.nn_distance > ISOLATED)]
+    s = int((cand.mag - mag).abs().idxmin())
+    targets = {
+        f"White dwarf, F146 = {stars.mag[0]:.2f}": 0,
+        f"Isolated star, F146 = {stars.mag[s]:.2f}": s,
+    }
+    apertures = [(f"{r:g} px", r) for r in RADII] + [
+        (f"{a}″\n({r:.2f} px)", r) for a, r in zip((0.2, 0.4, 0.8), ROMAN_RADII, strict=True)
+    ]
+    phot = psf_photometry(epsf, 5)
+    yy, xx = np.indices(image.shape)
+    fig, ax = plt.subplots(2, 2, figsize=(14, 11), layout="constrained", width_ratios=(1, 1.45))
+    tables, always_bad = {}, {}
+    for row, (label, k) in enumerate(targets.items()):
+        start = np.median(pos[:, k], axis=0)
+        fit = phot(image, mask=never, init_params=QTable({"x": [start[0]], "y": [start[1]]}))
+        x, y, flux = (float(fit[c][0]) for c in ("x_fit", "y_fit", "flux_fit"))
+        model = epsf.copy()
+        model.x_0, model.y_0, model.flux = x, y, flux
+        star = model(xx, yy)
+        sky = sky_level(
+            CircularAnnulus((x, y), *BACKGROUND).to_mask(method="center").get_values(image)
+        )
+        other = np.where(never, 0.0, image - sky - star)
+        rows = []
+        for name, r in apertures:
+            ap = CircularAperture((x, y), r)
+            rows.append(
+                {
+                    "aperture": name.replace("\n", " "),
+                    "star (DN/s)": float(aperture_photometry(star, ap)["aperture_sum"][0]),
+                    "sky (DN/s)": sky * ap.area,
+                    "other (DN/s)": float(aperture_photometry(other, ap)["aperture_sum"][0]),
+                }
+            )
+        t = pd.DataFrame(rows).set_index("aperture")
+        t["star's light caught (%)"] = 100 * t["star (DN/s)"] / star.sum()
+        t["star's share of the aperture (%)"] = 100 * t["star (DN/s)"] / t.iloc[:, :3].sum(axis=1)
+        tables[label] = t
+
+        cx, cy = int(round(x)), int(round(y))
+        zoom = np.s_[cy - half : cy + half + 1, cx - half : cx + half + 1]
+        a = ax[row, 0]
+        a.imshow(
+            np.log10(np.clip(image[zoom] - sky, 0.1, None)),
+            cmap="magma",
+            vmin=-1,
+            vmax=np.log10(np.nanmax(image[zoom]) - sky),
+            extent=(cx - half - 0.5, cx + half + 0.5, cy - half - 0.5, cy + half + 0.5),
+        )
+        for r in RADII:
+            a.add_patch(plt.Circle((x, y), r, fill=False, ec="w", lw=1))
+        for r in ROMAN_RADII:
+            a.add_patch(plt.Circle((x, y), r, fill=False, ec="#4fc3f7", lw=1.4, ls="--"))
+        for r in BACKGROUND:
+            a.add_patch(plt.Circle((x, y), r, fill=False, ec="#7cfc00", lw=1.2, ls=":"))
+        ny, nx = np.nonzero(never[zoom])
+        always_bad[label] = len(nx)
+        a.plot(nx + cx - half, ny + cy - half, "x", c="#7cfc00", ms=6, mew=1.5)
+        a.set(title=f"{label}: median image (log scale)", xlabel="x (pixels)", ylabel="y (pixels)")
+
+        b = ax[row, 1]
+        at = np.arange(len(t))
+        b.bar(at, t["star (DN/s)"], color="C0", label="the star's own light (ePSF model)")
+        b.bar(
+            at,
+            t["sky (DN/s)"],
+            bottom=t["star (DN/s)"],
+            color="0.7",
+            label="sky (ring level × area)",
+        )
+        up = t["other (DN/s)"].clip(lower=0)
+        b.bar(
+            at,
+            t["other (DN/s)"],
+            bottom=np.where(up > 0, t["star (DN/s)"] + t["sky (DN/s)"], 0),
+            color="C3",
+            label="other sources, spikes, light beyond 7.5 px",
+        )
+        b.axhline(0, color="k", lw=0.8)
+        b.axvline(len(RADII) - 0.5, color="0.5", lw=0.8, ls="--")
+        b.set_xticks(at, [n for n, _ in apertures], fontsize=9)
+        b.set(
+            ylim=(0, 1.45 * t.iloc[:, :3].clip(lower=0).sum(axis=1).max()),  # room for the legend
+            ylabel="DN/s in the aperture",
+            xlabel="aperture radius: ours, then Roman's catalog (right of the dashed line)",
+            title=f"{label}: what each aperture collects",
+        )
+        c = b.twinx()
+        c.spines["right"].set_visible(True)
+        c.plot(at, t["star's light caught (%)"], "ko-", label="share of the star model's light")
+        c.set(
+            ylim=(0, 150),
+            yticks=range(0, 101, 20),
+            ylabel="share of the star model's light caught (%)",
+        )
+        if row == 0:
+            lines = b.get_legend_handles_labels()[0] + c.get_legend_handles_labels()[0]
+            b.legend(handles=lines, loc="upper left", fontsize=9)
+    fig.legend(
+        handles=[
+            Line2D(
+                [],
+                [],
+                c="w",
+                mec="0.3",
+                lw=1.5,
+                label=f"our apertures {', '.join(f'{r:g}' for r in RADII)} px",
+            ),
+            Line2D([], [], c="#4fc3f7", lw=1.5, ls="--", label="Roman's 0.2, 0.4, 0.8″ apertures"),
+            Line2D([], [], c="#7cfc00", lw=1.5, ls=":", label="sky ring, 12-20 px"),
+            Line2D(
+                [],
+                [],
+                c="#7cfc00",
+                marker="x",
+                ls="",
+                mew=1.5,
+                label="DO_NOT_USE in every exposure",
+            ),
+        ],
+        loc="outside lower left",
+        ncols=4,
+        fontsize=9,
+        facecolor="0.25",
+        labelcolor="w",
+    )
+    save(fig, "7_aperture_budget")
+    print(
+        "The ePSF was built from 15-pixel cutouts, so the star model ends 7.5 px from the centre: "
+        "light beyond that counts as 'other'."
+    )
+    print(
+        f"{int(never.sum())} stamp pixels are DO_NOT_USE in every exposure and have no value in "
+        "the median image; there the star model alone is counted."
+    )
+    with pd.option_context("display.width", 200):
+        for label, t in tables.items():
+            print(f"\n{label} ({always_bad[label]} always-DO_NOT_USE pixels in the zoom):")
+            print(t.round(1).to_string())
+    return tables
+
+
 def psf_changes(lc, ap_flux, pos, stamps):
     """Track the PSF's sharpness and the pointing through the series, and the error pattern
     inside a pixel."""
@@ -1121,7 +1414,10 @@ def bad_pixel_map(stamps, pos, lc, radius=4.0):
     for kind in ("always", "sometimes"):
         count = int((frac == 1).sum() if kind == "always" else ((frac > 0) & (frac < 1)).sum())
         label = "every exposure" if kind == "always" else "only some exposures"
-        print(f"Pixels in this box flagged DO_NOT_USE in {label}: {count}. Their flags:")
+        print(
+            f"Pixels in this box flagged DO_NOT_USE in {label}: {count}."
+            + (" Their flags:" if count else "")
+        )
         for key, k in sorted(combos[kind].items(), key=lambda kv: -kv[1]):
             print(f"   {k:4d} × {key}")
     print(
@@ -1133,7 +1429,7 @@ def bad_pixel_map(stamps, pos, lc, radius=4.0):
 def deep_reference(stamps, pos):
     """Median of all exposures, aligned on the white dwarf to the nearest pixel: a deep image of
     the static field. Bad pixels are left out of the median."""
-    image = quiet_nanmedian(np.where(bad_pixels(stamps), np.nan, stamps["sci"]), axis=0)
+    image = median_image(stamps)
     single = stamps["sci"][len(stamps["sci"]) // 2]
     pixel_noise = np.nanmedian(robust_scatter(stamps["sci"], axis=0))  # one exposure
     ref_noise = 1.253 * pixel_noise / np.sqrt(len(stamps["sci"]))  # a median is 1.25× noisier
@@ -1176,7 +1472,7 @@ def spike_angles(ref, star, radii=(60, 110)):
     that have a partner 180° away (each spike has one on the opposite side of the star)."""
     angles = np.arange(-180, 180, 0.2)
     rr = np.arange(*radii, 1.0)
-    profile = np.array([np.nanmedian(_polar(ref, star, rr, a)) for a in angles])
+    profile = np.array([quiet_nanmedian(_polar(ref, star, rr, a), axis=None) for a in angles])
     profile = np.nan_to_num(profile - np.nanmedian(profile))
     peaks, _ = find_peaks(profile, height=0.2 * profile.max(), distance=10)
     found = angles[peaks]
@@ -1456,12 +1752,7 @@ def without_neighbours(rows, lc, stamps, pos, epsf, radius=4.0, within=25):
     """Fit and subtract the PSF of every catalogued star within `within` px of the white dwarf,
     then repeat the white dwarf's aperture photometry. Returns both light curves."""
     bad = bad_pixels(stamps)
-    phot = PSFPhotometry(
-        epsf,
-        fit_shape=(5, 5),
-        aperture_radius=3,
-        localbkg_estimator=LocalBackground(*BACKGROUND, MMMBackground()),
-    )
+    phot = psf_photometry(epsf, 5)
     before, after, sky_change = [], [], []
     for i, stem in enumerate(lc["stems"]):
         cat = rows[rows.stem == stem].dropna(subset=["x_psf", "y_psf"])
