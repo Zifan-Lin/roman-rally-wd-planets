@@ -7,6 +7,7 @@ Every file is read from the public anonymous S3 bucket ``stpubdata``.
 
 import importlib
 import json
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -131,6 +132,19 @@ def robust_scatter(values, axis=None):
     """Standard deviation estimated from the median absolute deviation (insensitive to outliers)."""
     med = np.nanmedian(values, axis=axis, keepdims=True)
     return 1.4826 * np.nanmedian(np.abs(values - med), axis=axis)
+
+
+def sky_level(values):
+    """3-sigma-clipped median of the finite values (bad pixels are NaN and are left out)."""
+    values = np.asarray(values, dtype=float)
+    return sigma_clipped_stats(values[np.isfinite(values)], sigma=3)[1]
+
+
+def quiet_nanmedian(values, axis):
+    """np.nanmedian without the warning for pixels that have no value at all (they give NaN)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(values, axis=axis)
 
 
 def ab_mag(flux_njy):
@@ -282,7 +296,7 @@ def one_exposure(fs, n=EXAMPLE):
         var_poisson=var_poisson[box].copy(),
     )
 
-    binned = np.nanmedian(
+    binned = quiet_nanmedian(
         data[: 4088 // 8 * 8, : 4088 // 8 * 8].reshape(511, 8, 511, 8), axis=(1, 3)
     )
     fig, ax = plt.subplots(1, 3, figsize=(15, 5), layout="constrained")
@@ -307,7 +321,7 @@ def one_exposure(fs, n=EXAMPLE):
     save(fig, "2_exposure")
 
     clean = ex["dq"] == 0
-    _, sky, _ = sigma_clipped_stats(ex["sci"][clean], sigma=3)
+    sky = sky_level(ex["sci"][clean])
     sky_err = np.nanmedian(ex["err"][clean])
     poisson_share = np.nanmedian(ex["var_poisson"][clean] / ex["err"][clean].astype(float) ** 2)
     print(
@@ -526,7 +540,7 @@ def color_image(fs):
         scaled = np.nan_to_num(np.clip(image / np.nanpercentile(image, 99.5), 0, 1))
         channels.append(np.arcsinh(10 * scaled) / np.arcsinh(10))
     fig, ax = plt.subplots(figsize=(6.5, 6.5), layout="constrained")
-    ax.imshow(np.stack(channels, axis=-1))
+    ax.imshow(np.clip(np.stack(channels, axis=-1), 0, 1))
     ax.plot(*pos, "o", ms=26, mfc="none", mec="w", mew=1.2)
     ax.set(
         title="F062 (blue), F129 (green), F146 (red); white dwarf circled",
@@ -715,9 +729,9 @@ def aperture_light_curves(stamps, pos, radii=RADII, bad=None):
         image = np.where(bad[i], np.nan, stamps["sci"][i])
         sky = np.array(
             [
-                sigma_clipped_stats(
-                    CircularAnnulus(p, *BACKGROUND).to_mask("center").get_values(image), sigma=3
-                )[1]
+                sky_level(
+                    CircularAnnulus(p, *BACKGROUND).to_mask(method="center").get_values(image)
+                )
                 for p in pos[i]
             ]
         )
@@ -743,7 +757,7 @@ def build_psf(stamps, lc, pos, oversampling=2):
     bad = bad_pixels(stamps)
     cutouts = []
     for i in range(0, len(stamps["sci"]), 2):
-        _, sky, _ = sigma_clipped_stats(np.where(bad[i], np.nan, stamps["sci"][i]), sigma=3)
+        sky = sky_level(stamps["sci"][i][~bad[i]])
         image = np.where(bad[i], np.nan, stamps["sci"][i] - sky)
         found = extract_stars(
             NDData(image), Table({"x": pos[i, use, 0], "y": pos[i, use, 1]}), size=15
@@ -997,7 +1011,7 @@ def sky_noise(stamps, radius=3.0, n=150):
     """Measure the noise in apertures on empty sky and compare it with the error array's
     prediction."""
     bad = bad_pixels(stamps)
-    med = np.nanmedian(stamps["sci"], axis=0)
+    med = quiet_nanmedian(stamps["sci"], axis=0)
     anybad = bad.any(axis=0)
     rng = np.random.default_rng(1)
     spots = []
@@ -1011,7 +1025,7 @@ def sky_noise(stamps, radius=3.0, n=150):
     F = np.zeros((len(stamps["sci"]), len(spots)))
     E = F.copy()
     for i in range(len(F)):
-        _, sky, _ = sigma_clipped_stats(np.where(bad[i], np.nan, stamps["sci"][i]), sigma=3)
+        sky = sky_level(stamps["sci"][i][~bad[i]])
         t = aperture_photometry(
             stamps["sci"][i] - sky, CircularAperture(spots, radius), error=stamps["err"][i]
         )
