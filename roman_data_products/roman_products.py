@@ -2965,24 +2965,26 @@ def _independent_ogle_plot(ax, key, target, fine):
 
 
 def _control_extraction_row(axes, key, name, flux, t, fine, model, ogle_fit):
-    """Draw the Roman light curve and its signed residuals at each exposure time."""
-    curve, roman_resid, *ogle_axes = axes
+    """Draw the Roman light curve, with separate residuals for variable stars."""
+    curve, *residual_axes = axes
+    rel = flux / np.nanmedian(flux)
+    color = f"C{CONTROL_METHODS.index(name)}"
+    curve.plot(t, 100 * (rel - 1), ".", ms=3, color=color)
+    if not residual_axes:
+        curve.axhline(0, color="k", lw=1.05, zorder=0)
+        return
+
+    roman_resid, ogle_resid = residual_axes
     targets = CONTROLS | MORE_CONTROLS
     target = targets[key]
-    rel = flux / np.nanmedian(flux)
     fitted = np.ones_like(t) if model is None else model(t)
     smooth = np.ones_like(fine) if model is None else model(fine)
     residual = rel / fitted - 1 if key == "binary" else rel - fitted
-    color = f"C{CONTROL_METHODS.index(name)}"
-    curve.plot(t, 100 * (rel - 1), ".", ms=3, color=color)
     curve.plot(fine, 100 * (smooth - 1), "k-", lw=1.05)
     roman_resid.plot(t, 100 * residual, ".", ms=3, color=color)
     for ax in (curve, roman_resid):
         _control_events(ax, target)
         ax.axhline(0, color="0.70", lw=0.75, zorder=0)
-    if not ogle_axes:
-        return
-    ogle_resid = ogle_axes[0]
     if ogle_fit is None:
         ogle_resid.text(
             0.5,
@@ -3009,22 +3011,25 @@ def _control_extraction_row(axes, key, name, flux, t, fine, model, ogle_fit):
 
 
 def control_class_report(ctl, group, phot, original_scatter, more, roman_models, ogle_fits):
-    """Save one class report, with one row per extraction and an independent OGLE reference."""
+    """Save one class report with one row per extraction and OGLE references for variables."""
     t = ctl["utc"]
     fine = np.linspace(t.min(), t.max(), 2000)
     targets = CONTROLS | MORE_CONTROLS
     keys = (group, f"{group}_2", f"{group}_3")
     variable = group != "constant"
-    widths = (1.8, 4.4, 3.5, 3.5) if variable else (1.8, 5.6, 5.6)
+    widths = (1.8, 4.4, 3.5, 3.5) if variable else (1.8, 8.2)
     titles = (
-        "Relative flux (%)",
-        "Roman-fit residual (%)" if variable else "Median residual (%)",
-        "Adjusted OGLE residual (%)",
+        ("Relative flux (%)", "Roman-fit residual (%)", "Adjusted OGLE residual (%)")
+        if variable
+        else ("Flux relative to median (%)",)
     )
     heights = []
     for key in keys:
         heights += [0.6] + ([1.05] if variable else []) + [1.0] * len(phot[key])
-    fig = plt.figure(figsize=(14.5, 0.99 * sum(heights) + 1.8), layout="constrained")
+    figsize = (
+        (14.5, 0.99 * sum(heights) + 1.8) if variable else (9.0, 0.78 * sum(heights) + 1.35)
+    )
+    fig = plt.figure(figsize=figsize, layout="constrained")
     grid = fig.add_gridspec(len(heights), len(widths), height_ratios=heights, width_ratios=widths)
     row = 0
     for key in keys:
@@ -3037,7 +3042,7 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
         if variable:
             label = fig.add_subplot(grid[row, 0])
             label.axis("off")
-            label.text(0, 0.5, "Independent OGLE\nI-band prediction", va="center", fontsize=10)
+            label.text(0, 0.5, "Unadjusted OGLE\nI-band prediction", va="center", fontsize=10)
             reference = fig.add_subplot(grid[row, 1])
             _independent_ogle_plot(reference, key, target, fine)
             legend = fig.add_subplot(grid[row, 2:])
@@ -3065,7 +3070,7 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
             )
             axes = [fig.add_subplot(grid[row, j]) for j in range(1, len(widths))]
             if i == 0:
-                for ax, title in zip(axes, titles[: len(axes)], strict=True):
+                for ax, title in zip(axes, titles, strict=True):
                     ax.set_title(title, loc="left", fontsize=10)
             _control_extraction_row(
                 axes,
@@ -3096,7 +3101,9 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
     ]
     if variable:
         handles += [
-            Line2D([], [], color="#98501f", ls="--", label="OGLE template shifted and scaled"),
+            Line2D(
+                [], [], color="#98501f", ls="--", label="OGLE template adjusted to each extraction"
+            ),
             Patch(facecolor="0.89", label="Predicted event window"),
         ]
     fig.legend(handles=handles, loc="outside lower center", ncols=len(handles), fontsize=10)
