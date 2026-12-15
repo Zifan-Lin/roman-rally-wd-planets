@@ -994,16 +994,17 @@ def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5, grouper=None):
 CRDS = "https://roman-crds.stsci.edu/unchecked_get/references/roman/"
 
 
-def roman_psf(fs, stamps, pos, half=12, verbose=True):
+def roman_psf(fs, stamps, pos, half=12, verbose=True, detector=13):
     """The PSF model Roman's pipeline used for the catalog PSF fluxes of these images.
 
     Its name is in the L2 file (meta.ref_file.epsf); the file is public on Roman's calibration
     reference server (CRDS) and is downloaded once to cache/. It holds a grid of models across
-    the detector. We take the one nearest the white dwarf, at the pipeline's default focus and
+    the detector. We take the one nearest the supplied position, at the pipeline's default focus and
     spectral type, and keep the central 2 × `half` + 1 pixels (the file normalises its models
     within 12 px).
     """
-    with open_asdf(fs, SERIES.format(level="L2", n=EXAMPLE) + "_cal.asdf") as cal:
+    stem = SERIES.format(level="L2", n=EXAMPLE).replace("_wfi13_", f"_wfi{detector:02d}_")
+    with open_asdf(fs, stem + "_cal.asdf") as cal:
         name = str(cal["meta"]["ref_file"]["epsf"]).removeprefix("crds://")
     path = CACHE / name
     if not path.exists():
@@ -1040,7 +1041,8 @@ def roman_psf(fs, stamps, pos, half=12, verbose=True):
         f"against a PSF about 120 mas wide."
     )
     print(
-        f"White dwarf at detector ({x_det:.0f}, {y_det:.0f}); nearest grid point "
+        f"{'White dwarf' if detector == 13 else 'Target'} at detector "
+        f"({x_det:.0f}, {y_det:.0f}); nearest grid point "
         f"({grid_x[k]:g}, {grid_y[k]:g}), {np.hypot(grid_x[k] - x_det, grid_y[k] - y_det):.0f} "
         f"px away. Using focus {focus[0]} and spectral type {types[spectral]}, the pipeline's "
         "default" + (" (all three spectral types hold the same image)." if same else ".")
@@ -2098,6 +2100,138 @@ CONTROLS = {
         event="predicted secondary eclipse",
         events=("19:06",),
         event_err_min=4,
+        solutions={
+            "OGLE": dict(
+                period_h=10.360431,
+                ref_utc=19.0425,
+                coefficients=(
+                    (-0.021117, -0.002345),
+                    (0.043459, 0.004151),
+                    (-0.009713, -0.003117),
+                    (0.010102, 0.001038),
+                    (-0.005934, -0.0025),
+                    (0.005213, 0.001961),
+                ),
+            )
+        },
+    ),
+}
+MORE_CONTROLS = {
+    "constant_2": dict(
+        label="constant star",
+        name="Gaia DR3 4657977764409316352",
+        source="Gaia DR3; in no OGLE variable-star catalog",
+        detector=13,
+        f146=18.9,
+        roman=[(80.545811, -69.762305)],
+    ),
+    "constant_3": dict(
+        label="constant star",
+        name="Gaia DR3 4657977695691413504",
+        source="Gaia DR3; in no OGLE variable-star catalog",
+        detector=13,
+        f146=20.0,
+        roman=[(80.562643, -69.761191)],
+    ),
+    "pulsator_2": dict(
+        label="δ Scuti star",
+        name="OGLE-LMC-DSCT-01376",
+        source=CONTROLS["pulsator"]["source"],
+        detector=13,
+        f146=20.4,
+        roman=[(80.390946, -69.728557)],
+        period_h=1.8125,
+        amp_I=0.127,
+        event_err_min=4,
+        events=("16:55", "18:44", "20:32", "22:21"),
+        solutions={
+            "OGLE": dict(
+                period_h=1.812541,
+                ref_utc=16.91611,
+                coefficients=(
+                    (-0.063419, -0.004655),
+                    (-0.008982, 0.009227),
+                    (0.004614, -0.004589),
+                ),
+            )
+        },
+    ),
+    "pulsator_3": dict(
+        label="δ Scuti star",
+        name="OGLE-LMC-DSCT-08873",
+        source=CONTROLS["pulsator"]["source"],
+        detector=13,
+        f146=20.2,
+        roman=[(80.536817, -69.75629), (80.536449, -69.75642)],
+        period_h=3.2777,
+        amp_I=0.11,
+        neighbour_f146=21.7,
+        event_err_min=8,
+        events=("17:16", "20:33"),
+        solutions={
+            "OGLE": dict(
+                period_h=3.277723,
+                ref_utc=17.27339,
+                coefficients=(
+                    (-0.046027, -0.016995),
+                    (-0.012733, 0.00707),
+                    (0.002669, 0.000964),
+                ),
+            )
+        },
+    ),
+    "binary_2": dict(
+        label="eclipsing binary",
+        name="OGLE-LMC-ECL-47815",
+        source=CONTROLS["binary"]["source"],
+        detector=6,
+        f146=19.9,
+        roman=[(79.877355, -69.371336)],
+        period_h=12.0606,
+        depth_I=(0.241, 0.156),
+        event_err_min=3,
+        events=("17:27",),
+        solutions={
+            "OGLE": dict(
+                period_h=12.0606,
+                ref_utc=17.45202,
+                coefficients=(
+                    (-0.028757, 0.015735),
+                    (0.086247, 0.001508),
+                    (-0.010252, -0.001861),
+                    (0.011782, -2e-05),
+                    (-0.003321, -0.001236),
+                    (0.002541, -0.001166),
+                ),
+            )
+        },
+    ),
+    "binary_3": dict(
+        label="eclipsing binary",
+        name="OGLE-LMC-ECL-48182",
+        source=CONTROLS["binary"]["source"],
+        detector=5,
+        f146=(21.4, 21.4),
+        roman=[(80.22336, -69.396201), (80.223571, -69.396209)],
+        period_h=10.6161,
+        depth_I=(0.356, 0.26),
+        event_err_min=2,
+        events=("17:27", "22:42"),
+        solutions={
+            "OGLE": dict(
+                period_h=10.616056,
+                ref_utc=17.44771,
+                coefficients=(
+                    (-0.013924, 0.012273),
+                    (0.116749, -0.007356),
+                    (-0.00857, 0.002152),
+                    (0.028283, -0.002273),
+                    (-0.003821, 0.001108),
+                    (0.012757, -8.6e-05),
+                ),
+            )
+        },
+        catalog_position=(80.223560, -69.396209),
     ),
 }
 CONTROL_COLUMNS = [
@@ -2115,6 +2249,21 @@ CONTROL_COLUMNS = [
 CONTROL_NEAR = 30  # px: catalog sources kept around each control target
 CONTROL_HALF = 30  # px: the new stamps are 61 × 61 pixels
 NEW_STAMPS = ("pulsator", "binary")  # the constant star is inside the white dwarf's stamps
+
+
+def distance(rows, ra, dec):
+    """Angular distance in arcsec on the local sky tangent plane."""
+    return np.hypot((rows.ra_psf - ra) * np.cos(np.radians(dec)), rows.dec_psf - dec) * 3600
+
+
+def fixed_pixel(rows, ra, dec):
+    """Fit a local linear sky-to-pixel map and evaluate it at the fixed sky position."""
+    nearby = rows[distance(rows, ra, dec) < CONTROL_NEAR * PIXEL]
+    design = np.c_[np.ones(len(nearby)), (nearby.ra_psf - ra) * 3600, (nearby.dec_psf - dec) * 3600]
+    fit, _, rank, _ = np.linalg.lstsq(design, nearby[["x_psf", "y_psf"]], rcond=None)
+    if rank != 3 or not np.isfinite(fit).all():
+        raise ValueError(f"Cannot fit a local WCS around ({ra}, {dec})")
+    return fit[0]
 
 
 def _one_control_catalog(fs, n):
@@ -2573,3 +2722,456 @@ def control_precision_plot(constant, pulsator, binary):
         loc="outside lower center",
     )
     save(fig, "9_control_precision")
+
+
+# ------------------------------------------------- 9.1 Six more control targets
+CONTROL_METHODS = (
+    CATALOG_PSF_LABEL,
+    "Roman catalog: 0.4″ aperture",
+    "our 3-px aperture",
+    EMPIRICAL_PSF_LABEL,
+    ROMAN_MODEL_PSF_LABEL,
+)
+
+
+def read_more_controls(cache=CACHE):
+    """Load the prepared catalog rows and stamps, keyed by the names stored with the stamps."""
+    rows_path = cache / "more_control_rows.parquet"
+    stamps_path = cache / "more_control_stamps.npz"
+    if not rows_path.is_file() or not stamps_path.is_file():
+        raise FileNotFoundError(
+            "Missing control data. Run python prepare_more_controls.py in this folder first."
+        )
+    with np.load(stamps_path) as data:
+        names = data["names"]
+        planes = {key: data[key] for key in data.files if key != "names"}
+    stamps = {
+        name: {key: values[:, i] for key, values in planes.items()} for i, name in enumerate(names)
+    }
+    return pd.read_parquet(rows_path), stamps
+
+
+def more_control_photometry(fs, ctl, stamps, rows, new_stamps, epsf):
+    """Use fixed sky positions to centre apertures and initialize PSF fits.
+
+    Also return the two component light curves and catalog identifications for the close pair.
+    """
+    grouper = SourceGrouper(min_separation=15)
+    groups = rows.groupby(["det", "stem"], sort=False)
+    columns = ["psf_flux", "psf_flux_err", "aper04_flux", "aper04_flux_err"]
+    out = {}
+    for key, target in MORE_CONTROLS.items():
+        detector, sky = target["detector"], target["roman"]
+        st = new_stamps.get(key, stamps)
+        close_pair = key == "binary_3"
+        match_sky = target.get("catalog_position", sky[0])
+        tolerance = 0.2 if close_pair else 0.1  # arcsec
+        catalog = np.full((len(ctl["stems"]), len(columns)), np.nan)
+        positions = []
+        kinds, excluded = [], []
+        for i, stem in enumerate(ctl["stems"]):
+            detector_stem = stem.replace("_wfi13_", f"_wfi{detector:02d}_")
+            exposure = groups.get_group((detector, detector_stem))
+            positions.append([fixed_pixel(exposure, *star) for star in sky])
+            separation = distance(exposure, *match_sky)
+            matched = separation.min() < tolerance
+            if matched:
+                catalog[i] = exposure.loc[separation.idxmin(), columns].to_numpy(dtype=float)
+            if close_pair:
+                # The diagnostic includes every detection on either star, even outside
+                # the matching radius used for the combined catalog light curve.
+                eclipse_sep = distance(exposure, *sky[0])
+                has_eclipsing = eclipse_sep.min() < 0.06
+                has_steady = distance(exposure, *sky[1]).min() < 0.06
+                if has_eclipsing and has_steady:
+                    kind = "Both stars"
+                elif has_eclipsing:
+                    kind = "Eclipsing star only"
+                elif has_steady:
+                    kind = "Steady star only"
+                else:
+                    kind = "One source between the stars"
+                kinds.append(kind)
+                excluded.append(
+                    exposure.loc[eclipse_sep.idxmin(), "psf_flux"]
+                    if has_eclipsing and not matched
+                    else np.nan
+                )
+        origin = np.column_stack((st["x0"], st["y0"]))
+        pos = np.asarray(positions) - origin[:, None, :]
+        centre = pos.mean(axis=1, keepdims=True) if close_pair else pos[:, :1]
+        bad = bad_pixels(st)
+        ap, ap_err = aperture_light_curves(st, centre, radii=(3.0,), bad=bad)
+        methods = {
+            CATALOG_PSF_LABEL: (catalog[:, 0], catalog[:, 1]),
+            "Roman catalog: 0.4″ aperture": (catalog[:, 2], catalog[:, 3]),
+            "our 3-px aperture": (ap[0, :, 0], ap_err[0, :, 0]),
+        }
+        if detector == 13:
+            flux, err = psf_light_curves(st, pos, epsf, bad=bad, grouper=grouper)
+            methods[EMPIRICAL_PSF_LABEL] = (flux[:, 0], err[:, 0])
+        model = roman_psf(fs, st, pos, verbose=False, detector=detector)
+        flux, err = psf_light_curves(st, pos, model, bad=bad, grouper=grouper)
+        if close_pair:
+            methods[ROMAN_MODEL_PSF_LABEL] = (flux.sum(axis=1), np.hypot(err[:, 0], err[:, 1]))
+            pair = {
+                "stamps": st,
+                "positions": pos,
+                "kind": np.array(kinds),
+                "excluded_catalog_psf": np.array(excluded),
+                "eclipsing": (flux[:, 0], err[:, 0]),
+                "steady": (flux[:, 1], err[:, 1]),
+            }
+        else:
+            methods[ROMAN_MODEL_PSF_LABEL] = (flux[:, 0], err[:, 0])
+        out[key] = methods
+    return out, pair
+
+
+def _ogle_flux(solution, utc):
+    ref = solution.get("ref_utc", solution.get("first_max_utc"))
+    phase = 2 * np.pi * (utc - ref) / solution["period_h"]
+    mag = sum(
+        a * np.cos(j * phase) + b * np.sin(j * phase)
+        for j, (a, b) in enumerate(solution["coefficients"], 1)
+    )
+    return 10 ** (-0.4 * mag)
+
+
+def _fit_ogle(solution, t, rel):
+    """Grid-search a lag and fit the scale and level of the normalized OGLE flux."""
+    best_score = np.inf
+    for lag in range(-40, 41):
+        ogle = _ogle_flux(solution, t - lag / 60)
+        norm = np.median(ogle)
+        design = np.column_stack((ogle / norm, np.ones_like(ogle)))
+        ok = np.isfinite(rel)
+        for _ in range(3):
+            coef = np.linalg.lstsq(design[ok], rel[ok], rcond=None)[0]
+            residual = rel - design @ coef
+            width = 5 * robust_scatter(residual[ok])
+            ok &= np.abs(residual) < width
+        score = np.nansum(np.minimum(np.abs(residual), width) ** 2)
+        if score < best_score:
+            best_score = score
+            best = (lag, *coef, norm)
+    return best
+
+
+def more_control_check(ctl, original, more):
+    """Print scatter for the six additions and OGLE comparisons for all six variables."""
+    t = ctl["utc"]
+    targets = {**CONTROLS, **MORE_CONTROLS}
+    scatter, comparisons = [], []
+    models, ogle_fits = {}, {}
+    for key, methods in (original | more).items():
+        target = targets[key]
+        solutions = target.get("solutions", {})
+        solution = solutions.get("B" if key == "pulsator" else "OGLE")
+        models[key], ogle_fits[key] = {}, {}
+        for method, (flux, err) in methods.items():
+            rel = flux / np.nanmedian(flux)
+            comparison = {"shift (min)": np.nan, "scale": np.nan}
+            if solution:
+                fit = _fit_ogle(solution, t, rel)
+                comparison = {
+                    "shift (min)": fit[0],
+                    "scale": fit[1],
+                    "OGLE fit": "catalog match changes"
+                    if key == "binary_3" and method.startswith("Roman catalog")
+                    else "",
+                }
+                comparisons.append({"target": key, "method": method, **comparison})
+                if not comparison["OGLE fit"]:
+                    ogle_fits[key][method] = fit
+            if key in more:
+                if solution:
+                    harmonics = 3 if key.startswith("pulsator") else 5
+                    model = _fourier(t, rel, solution["period_h"], harmonics=harmonics)
+                    models[key][method] = model
+                    residual = rel - model(t)
+                else:
+                    residual = rel - 1  # median after normalization
+                scatter.append(
+                    {
+                        "target": key,
+                        "method": method,
+                        "exposures": int(np.isfinite(flux).sum()),
+                        "scatter (%)": 100 * robust_scatter(residual),
+                        "predicted (%)": 100 * np.nanmedian(err / flux),
+                        **comparison,
+                    }
+                )
+    scatter, comparisons = pd.DataFrame(scatter), pd.DataFrame(comparisons)
+    print("Six more controls: robust scatter per 66 s exposure and error-array prediction")
+    print(
+        scatter.drop(columns=["shift (min)", "scale", "OGLE fit"]).round(2).to_string(index=False)
+    )
+    print("\nOGLE I-band curves fitted to Roman F146 (positive shift means Roman is later)")
+    print("The two catalog curves for binary_3 have no usable OGLE fit.")
+    print(comparisons.round(2).to_string(index=False, na_rep="—"))
+    return scatter, comparisons, models, ogle_fits
+
+
+def _control_events(ax, target):
+    for event in target.get("events", ()):
+        hour, width = _hours(event), target["event_err_min"] / 60
+        ax.axvspan(hour - width, hour + width, color="0.89", zorder=0)
+
+
+def _control_time_axis(ax, t):
+    hours = np.arange(np.ceil(t.min()), t.max())
+    ax.set_xticks(hours, [f"{hour:02.0f}:00" for hour in hours])
+
+
+def _adjusted_ogle(key, target, fit, t):
+    lag, scale, level, norm = fit
+    solution = target["solutions"]["B" if key == "pulsator" else "OGLE"]
+    return scale * _ogle_flux(solution, t - lag / 60) / norm + level
+
+
+def more_control_plot(ctl, phot, scatter, ogle_fits):
+    """Offset Roman light curves and the fitted OGLE curves for the six additions."""
+    t = ctl["utc"]
+    fine = np.linspace(t.min(), t.max(), 2000)
+    fig, axes = plt.subplots(3, 2, figsize=(15.5, 10), layout="constrained")
+    for ax, (key, methods) in zip(axes.flat, phot.items(), strict=True):
+        target = MORE_CONTROLS[key]
+        step = 40 if key == "binary_3" else 15
+        measured = scatter.loc[scatter.target == key].set_index("method")["scatter (%)"]
+        _control_events(ax, target)
+        for i, (method, (flux, _)) in enumerate(methods.items()):
+            offset = -i * step
+            rel = 100 * (flux / np.nanmedian(flux) - 1) + offset
+            color = f"C{CONTROL_METHODS.index(method)}"
+            ax.plot(t, rel, ".", ms=3.2, color=color)
+            if method in ogle_fits[key]:
+                model = _adjusted_ogle(key, target, ogle_fits[key][method], fine)
+                ax.plot(fine, 100 * (model - 1) + offset, "k-", lw=0.9)
+            ax.text(
+                t.max() + 0.13,
+                offset,
+                f"{method}\n{measured[method]:.2f} % scatter",
+                va="center",
+                color=color,
+                fontsize=9,
+            )
+        ax.set(
+            title=f"{target['name']} · {target['label']}",
+            xlim=(t.min() - 0.12, t.max() + 3.4),
+            ylabel=f"Relative flux (%), offset by {step} pp",
+        )
+        _control_time_axis(ax, t)
+    for ax in axes[-1]:
+        ax.set_xlabel("UTC on 17 November 2026")
+    save(fig, "9_more_controls")
+
+
+def close_pair_plot(ctl, phot, pair):
+    """Show the stamp, the catalog's changing identification and the resolved joint fit."""
+    t = ctl["utc"]
+    target = MORE_CONTROLS["binary_3"]
+    example = next(
+        i for i, stem in enumerate(ctl["stems"]) if int(stem.split("_")[0][-3:]) == EXAMPLE
+    )
+    pos = pair["positions"][example]
+    centre = pos.mean(axis=0)
+    x, y = np.rint(centre).astype(int)
+    cut = pair["stamps"]["sci"][example, y - 10 : y + 11, x - 10 : x + 11]
+    fig, (image, catalog, joint) = plt.subplots(
+        1, 3, figsize=(15, 5.6), layout="constrained", width_ratios=(0.85, 1.5, 1.45)
+    )
+    image.imshow(cut, extent=(-10.5, 10.5, -10.5, 10.5), cmap="gray", **stretch(cut))
+    image.add_patch(Circle(centre - (x, y), 3, ec="#f6c354", fill=False, lw=1.4))
+    for star, marker, color in zip(pos, ("x", "+"), ("#ff997c", "#80dded"), strict=True):
+        image.plot(*(star - (x, y)), marker=marker, color=color, mew=2, ms=8)
+    image.set(title=f"Exposure {EXAMPLE} · 21 × 21 px", xlabel="x (px)", ylabel="y (px)")
+    image.legend(
+        handles=[
+            Line2D([], [], marker="x", ls="", color="#cc4732", label="Eclipsing star"),
+            Line2D([], [], marker="+", ls="", color="#16809c", label="Steady star"),
+            Line2D([], [], marker="o", mfc="none", ls="", color="#977016", label="3-px aperture"),
+        ],
+        loc="lower center",
+        fontsize=8,
+    )
+    flux = phot["binary_3"][CATALOG_PSF_LABEL][0]
+    median = np.nanmedian(flux)
+    for label, color in (
+        ("Steady star only", "C0"),
+        ("One source between the stars", "C1"),
+        ("Both stars", "C2"),
+    ):
+        mask = pair["kind"] == label
+        catalog.plot(
+            t[mask],
+            100 * (flux[mask] / median - 1),
+            ".",
+            color=color,
+            label=f"{label} ({mask.sum()})",
+        )
+    excluded = pair["excluded_catalog_psf"]
+    outside = np.isfinite(excluded)
+    catalog.plot(
+        t[outside],
+        100 * (excluded[outside] / median - 1),
+        color="C3",
+        marker="D",
+        mfc="none",
+        ms=5,
+        linestyle="none",
+        label=f"Eclipsing star only ({outside.sum()}, outside match)",
+    )
+    catalog.set(title=CATALOG_PSF_LABEL, ylabel="Relative to catalog median (%)")
+    baseline = np.abs(t - 20) <= 0.75
+    for key, color in (("eclipsing", "C3"), ("steady", "C0")):
+        flux = pair[key][0]
+        joint.plot(
+            t,
+            100 * (flux / np.nanmedian(flux[baseline]) - 1),
+            ".",
+            color=color,
+            label=f"{key.capitalize()} star",
+        )
+    joint.set(title="Our joint fit with Roman's PSF model", ylabel="Relative to 20:00 UTC (%)")
+    for ax in (catalog, joint):
+        _control_events(ax, target)
+        _control_time_axis(ax, t)
+        ax.set_xlabel("UTC on 17 November 2026")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), fontsize=8)
+    fig.suptitle(target["name"])
+    save(fig, "9_close_pair")
+
+
+def control_method_summary(constant, pulsator, binary, more):
+    """Compare the measured and predicted scatter across all nine targets."""
+    targets = CONTROLS | MORE_CONTROLS
+    original = {"constant": constant, "pulsator": pulsator, "binary": binary}
+    methods = CONTROL_METHODS
+    fig, ax = plt.subplots(figsize=(11.5, 6.7), layout="constrained")
+    for y, key in enumerate(targets):
+        if key in original:
+            rows = original[key]
+            column = "scatter (%)" if key == "constant" else "residual scatter (%)"
+        else:
+            rows = more.loc[more.target == key].set_index("method")
+            column = "scatter (%)"
+        for i, method in enumerate(methods):
+            if method in rows.index:
+                row_y = y + (i - 2) * 0.11
+                ax.plot(float(rows.loc[method, column]), row_y, "o", color=f"C{i}", ms=5)
+                ax.plot(float(rows.loc[method, "predicted (%)"]), row_y, "k|", ms=4)
+    ax.set(
+        xscale="log",
+        xlabel="Scatter per 66 s exposure (%)",
+        yticks=range(len(targets)),
+        yticklabels=[target["name"] for target in targets.values()],
+    )
+    ax.invert_yaxis()
+    ax.set_xticks([0.25, 0.4, 0.6, 1, 2, 3, 6], ["0.25", "0.4", "0.6", "1", "2", "3", "6"])
+    ax.grid(axis="x", alpha=0.2)
+    handles = [
+        Line2D([], [], ls="", marker="o", color=f"C{i}", label=method)
+        for i, method in enumerate(methods)
+    ]
+    handles.append(Line2D([], [], ls="", marker="|", color="k", label="Error-array prediction"))
+    fig.legend(handles=handles, loc="outside lower center", ncols=2, fontsize=9)
+    save(fig, "9_method_summary")
+
+
+def control_class_reports(ctl, original, more, roman_models, ogle_fits):
+    """Plot each extraction and its residuals for the three stars in each class."""
+    t = ctl["utc"]
+    fine = np.linspace(t.min(), t.max(), 2000)
+    targets = CONTROLS | MORE_CONTROLS
+    photometry = original | more
+    for group, title in (
+        ("constant", "Constant stars"),
+        ("pulsator", "δ Scuti stars"),
+        ("binary", "Eclipsing binaries"),
+    ):
+        keys = [group, f"{group}_2", f"{group}_3"]
+        heights = []
+        for key in keys:
+            heights.append(0.48)
+            if key == group and key != "constant":
+                heights.append(1.0)
+            heights.extend([1] * len(photometry[key]))
+        fig = plt.figure(figsize=(14.5, 17), layout="constrained")
+        grid = fig.add_gridspec(len(heights), 3, height_ratios=heights, width_ratios=(1.6, 4, 4))
+        row = 0
+        for key in keys:
+            target = targets[key]
+            heading = fig.add_subplot(grid[row, :])
+            heading.axis("off")
+            heading.text(0, 0.05, target["name"], fontsize=12, weight="bold")
+            row += 1
+            if key in ("pulsator", "binary"):
+                prediction = fig.add_subplot(grid[row, 1])
+                for label, solution in target["solutions"].items():
+                    flux = _ogle_flux(solution, fine)
+                    prediction.plot(
+                        fine,
+                        100 * (flux / np.median(flux) - 1),
+                        color="0.2",
+                        ls=":" if label == "A" else "-",
+                        lw=1.25,
+                        label=f"OGLE solution {label}" if key == "pulsator" else "OGLE curve",
+                    )
+                _control_time_axis(prediction, t)
+                prediction.tick_params(labelbottom=False)
+                prediction.set_xlim(t.min() - 0.1, t.max() + 0.1)
+                legend_ax = fig.add_subplot(grid[row, 2])
+                legend_ax.axis("off")
+                handles, labels = prediction.get_legend_handles_labels()
+                legend_ax.legend(handles, labels, loc="center left", fontsize=9)
+                label_ax = fig.add_subplot(grid[row, 0])
+                label_ax.axis("off")
+                label_ax.text(0, 0.5, "Independent OGLE\nI-band prediction", va="center")
+                row += 1
+            for i, (method, (flux, _)) in enumerate(photometry[key].items()):
+                label_ax, curve, resid = [fig.add_subplot(grid[row, j]) for j in range(3)]
+                if i == 0:
+                    curve.set_title("Relative flux (%)", loc="left", fontsize=10)
+                    resid.set_title("Residual from Roman model (%)", loc="left", fontsize=10)
+                label_ax.axis("off")
+                label_ax.text(
+                    0,
+                    0.5,
+                    method.replace(": ", ":\n").replace("Roman's PSF model", "\nRoman's PSF model"),
+                    va="center",
+                    fontsize=10,
+                )
+                rel = flux / np.nanmedian(flux)
+                model = roman_models.get(key, {}).get(method)
+                fitted = np.ones_like(t) if model is None else model(t)
+                smooth = np.ones_like(fine) if model is None else model(fine)
+                residual = rel / fitted - 1 if key == "binary" else rel - fitted
+                color = f"C{CONTROL_METHODS.index(method)}"
+                curve.plot(t, 100 * (rel - 1), ".", ms=3, color=color)
+                curve.plot(fine, 100 * (smooth - 1), "k-", lw=0.9)
+                if method in ogle_fits[key]:
+                    adjusted = _adjusted_ogle(key, target, ogle_fits[key][method], fine)
+                    curve.plot(fine, 100 * (adjusted - 1), "--", color="#9b481a", lw=1.1)
+                resid.axhline(0, color="0.35", lw=0.8)
+                resid.plot(t, 100 * residual, ".", ms=3, color=color)
+                for ax in (curve, resid):
+                    _control_time_axis(ax, t)
+                    ax.set_xlim(t.min() - 0.1, t.max() + 0.1)
+                    if i == len(photometry[key]) - 1:
+                        ax.set_xlabel("UTC" if key == keys[-1] else "")
+                    else:
+                        ax.tick_params(labelbottom=False)
+                row += 1
+        handles = [
+            Line2D([], [], color="k", label="Roman model" if group != "constant" else "Median")
+        ]
+        if group != "constant":
+            handles.append(
+                Line2D(
+                    [], [], color="#9b481a", ls="--", label="OGLE fit adjusted in time and scale"
+                )
+            )
+        fig.legend(handles=handles, loc="outside lower center", ncols=2)
+        fig.suptitle(f"{title} · 17 November 2026", fontsize=16)
+        save(fig, f"9_{group}_report")

@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import roman_products as rp
+from roman_products import distance, fixed_pixel
 
 TARGETS = {
     # detector, RA and Dec in degrees, needs new stamps
@@ -38,10 +39,6 @@ def stem(detector, n, level):
     return rp.SERIES.format(level=level, n=n).replace("_wfi13_", f"_wfi{detector:02d}_")
 
 
-def distance(rows, ra, dec):
-    return np.hypot((rows.ra_psf - ra) * np.cos(np.radians(dec)), rows.dec_psf - dec) * 3600
-
-
 def read_catalog(fs, detector, n):
     path = stem(detector, n, "L4") + "_cat.parquet"
     with fs.open(path, "rb", block_size=4 * 1024**2) as handle:
@@ -58,15 +55,6 @@ def read_catalog(fs, detector, n):
         rows[key] = meta[f"roman.meta.exposure.{key}".encode()].decode()
     rows["det"] = detector
     return rows
-
-
-def fixed_pixel(rows, ra, dec):
-    nearby = rows[distance(rows, ra, dec) < rp.CONTROL_NEAR * rp.PIXEL]
-    design = np.c_[np.ones(len(nearby)), (nearby.ra_psf - ra) * 3600, (nearby.dec_psf - dec) * 3600]
-    fit, _, rank, _ = np.linalg.lstsq(design, nearby[["x_psf", "y_psf"]], rcond=None)
-    if rank != 3 or not np.isfinite(fit).all():
-        raise ValueError(f"Cannot fit a local WCS around ({ra}, {dec})")
-    return fit[0]
 
 
 def partial_plane(fs, path, array, block, boxes):
