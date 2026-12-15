@@ -21,6 +21,9 @@ The notebook reads from the public Roman archive on AWS (`s3://stpubdata`, no lo
 Its helpers are in `roman_products.py`. The Nexus provides numpy, pandas, matplotlib, astropy,
 scipy, asdf, roman_datamodels, s3fs, pyarrow and photutils.
 
+After a `git pull`, rerun the updated setup cell in the same kernel to reload `roman_products.py`.
+If you already built `lc`, you can go straight to the white dwarf preview in section 2.2.
+
 Run `python prepare_more_controls.py` once before the control-loading cell in section 3.
 
 | Step | First run | Later runs |
