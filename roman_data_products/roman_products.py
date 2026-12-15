@@ -95,6 +95,10 @@ SATURATED = int(PIXEL_FLAGS.SATURATED)
 FIGURES = Path("figures")
 CACHE = Path("cache")
 
+CATALOG_PSF_LABEL = "Roman catalog PSF flux"
+EMPIRICAL_PSF_LABEL = "Our empirical PSF fit"
+ROMAN_MODEL_PSF_LABEL = "Our fit with Roman's PSF model"
+
 
 # ---------------------------------------------------------------- small helpers
 def setup():
@@ -219,7 +223,7 @@ LEVEL_NOTES = {
     "coadd.asdf": "one visit resampled onto a fixed sky grid (skycell), from every detector "
     "that overlaps it",
     "asn.json": "list of the detector images that went into the coadd",
-    "cat.parquet": "source catalog: positions, PSF and aperture fluxes, flags",
+    "cat.parquet": "source catalog: positions, catalog PSF and aperture fluxes, flags",
     "segm.asdf": "segmentation map: which pixels belong to which catalog source",
 }
 
@@ -576,7 +580,7 @@ def detector_catalog(fs, ex):
     sep = SkyCoord(cat.ra_psf.values, cat.dec_psf.values, unit="deg").separation(WD).arcsec
     wd = cat.iloc[int(np.nanargmin(sep))]
     print(
-        f"\nThe white dwarf's row, {np.nanmin(sep):.3f}″ from its Gaia position: PSF flux "
+        f"\nThe white dwarf's row, {np.nanmin(sep):.3f}″ from its Gaia position: catalog PSF flux "
         f"{wd.psf_flux:,.0f} nJy "
         f"(F146 = {ab_mag(wd.psf_flux):.2f} AB), 0.4″ aperture flux {wd.aper04_flux:,.0f} nJy."
     )
@@ -944,7 +948,7 @@ def build_psf(stamps, lc, pos, oversampling=2):
     level = np.interp(fine, np.arange(-c, c + 1), profile / profile.max())
     fwhm = np.ptp(fine[level >= 0.5]) / oversampling
     print(
-        f"PSF built from {len(cutouts)} images of {len(use)} stars. "
+        f"Empirical PSF built from {len(cutouts)} images of {len(use)} stars. "
         f"Full width at half maximum: {fwhm:.2f} pixels = {fwhm * PIXEL:.2f}″."
     )
     half = epsf.data.shape[0] / oversampling / 2
@@ -959,7 +963,7 @@ def build_psf(stamps, lc, pos, oversampling=2):
     ax[1].axvspan(-0.5, 0.5, color="0.88", label="one detector pixel")
     ax[1].axhline(0.5, color="0.6", lw=0.8, ls="--")
     ax[1].set(
-        title="Cut through the centre",
+        title="Cut through the empirical PSF",
         xlabel="detector pixels",
         ylabel="relative brightness",
         xlim=(-4, 4),
@@ -1091,6 +1095,7 @@ def compare_psfs(epsf, roman):
     """Our empirical PSF against Roman's model, on the same grid, centre and normalisation."""
     c, ours, r = psf_on_grid(epsf)
     _, theirs, _ = psf_on_grid(roman)
+    empirical_name, roman_name = "Our empirical PSF", "Roman's PSF model"
     ext = (c[0] - 0.25, c[-1] + 0.25, c[0] - 0.25, c[-1] + 0.25)
     top = np.log10(max(ours.max(), theirs.max()))
     fig, ax = plt.subplot_mosaic(
@@ -1100,8 +1105,8 @@ def compare_psfs(epsf, roman):
         height_ratios=(1, 0.8),
     )
     for key, image, title in (
-        ("ours", ours, "Our empirical PSF"),
-        ("roman", theirs, "Roman's model"),
+        ("ours", ours, empirical_name),
+        ("roman", theirs, roman_name),
     ):
         im = ax[key].imshow(
             np.log10(np.clip(image, 1e-9, None)), cmap="magma", vmin=top - 4, vmax=top, extent=ext
@@ -1113,10 +1118,10 @@ def compare_psfs(epsf, roman):
     diff = 100 * (ours - theirs) / theirs.max()
     lim = np.abs(diff).max()
     im = ax["diff"].imshow(diff, cmap="RdBu_r", vmin=-lim, vmax=lim, extent=ext)
-    ax["diff"].set(title="Ours − Roman's", xlabel="x (pixels)")
+    ax["diff"].set(title="Empirical PSF − Roman's PSF model", xlabel="x (pixels)")
     fig.colorbar(im, ax=ax["diff"], label="% of Roman's peak", shrink=0.8)
     mid = len(c) // 2
-    for image, color, name in ((ours, "k", "ours"), (theirs, "C0", "Roman's")):
+    for image, color, name in ((ours, "k", empirical_name), (theirs, "C0", roman_name)):
         ax["cut"].plot(c, image[mid], "-", c=color, label=f"{name}, along x")
         ax["cut"].plot(c, image[:, mid], "--", c=color, label=f"{name}, along y")
     ax["cut"].set(
@@ -1129,7 +1134,10 @@ def compare_psfs(epsf, roman):
     )
     ax["cut"].legend(loc="upper right", fontsize=9)
     radii = np.arange(0.5, 7.51, 0.25)
-    fine = {name: psf_on_grid(m, step=0.1) for name, m in (("ours", epsf), ("Roman's", roman))}
+    fine = {
+        name: psf_on_grid(model, step=0.1)
+        for name, model in ((empirical_name, epsf), (roman_name, roman))
+    }
     for (name, (_, image, rr)), color in zip(fine.items(), ("k", "C0"), strict=True):
         ax["ee"].plot(radii, [100 * image[rr <= x].sum() for x in radii], c=color, label=name)
     ax["ee"].set(
@@ -1147,7 +1155,7 @@ def compare_psfs(epsf, roman):
         fontsize=9,
     )
     save(fig, "5_psf_compare")
-    table = pd.DataFrame({"ours": psf_numbers(epsf), "Roman's": psf_numbers(roman)})
+    table = pd.DataFrame({empirical_name: psf_numbers(epsf), roman_name: psf_numbers(roman)})
     print(table.round(2).to_string())
     return table
 
@@ -1156,26 +1164,26 @@ def psf_model_test(lc, stamps, pos, ours, epsf, roman, bins=(18, 19, 20, 21, 22,
     """The same PSF photometry as section 5.2 with Roman's model: the comparison stars with a
     5 × 5 fit box, and the white dwarf with the 9 × 9 box of section 8."""
     flux, err = psf_light_curves(stamps, pos, roman)
-    table = precision_table(lc, {"our model": ours, "Roman's model": (flux, err)})
+    table = precision_table(lc, {EMPIRICAL_PSF_LABEL: ours, ROMAN_MODEL_PSF_LABEL: (flux, err)})
     rows = {}
     for a, b in zip(bins[:-1], bins[1:], strict=True):
         sel = table.mag.between(a, b)
         rows[f"{a}-{b}"] = {
             "stars": int(sel.sum()),
-            "our model (%)": 100 * np.nanmedian(table["our model"][sel]),
-            "Roman's model (%)": 100 * np.nanmedian(table["Roman's model"][sel]),
-            "predicted (%)": 100 * np.nanmedian(table["our model predicted"][sel]),
+            f"{EMPIRICAL_PSF_LABEL} (%)": 100 * np.nanmedian(table[EMPIRICAL_PSF_LABEL][sel]),
+            f"{ROMAN_MODEL_PSF_LABEL} (%)": 100 * np.nanmedian(table[ROMAN_MODEL_PSF_LABEL][sel]),
+            "predicted (%)": 100 * np.nanmedian(table[f"{EMPIRICAL_PSF_LABEL} predicted"][sel]),
         }
     print("Median scatter per 66 s exposure, comparison stars, by F146 magnitude:")
     print(pd.DataFrame.from_dict(rows, orient="index").round(2).to_string())
-    better = np.mean(table["Roman's model"] < table["our model"])
-    print(f"Stars where Roman's model gives the lower scatter: {100 * better:.0f} %.")
+    better = np.mean(table[ROMAN_MODEL_PSF_LABEL] < table[EMPIRICAL_PSF_LABEL])
+    print(f"Stars where our fit with Roman's PSF model gives lower scatter: {100 * better:.0f} %.")
     print("\nThe white dwarf, 9 × 9 fit box, DO_NOT_USE pixels skipped:")
-    for name, model in (("our model", epsf), ("Roman's model", roman)):
+    for name, model in ((EMPIRICAL_PSF_LABEL, epsf), (ROMAN_MODEL_PSF_LABEL, roman)):
         f = psf_light_curves(stamps, pos[:, :1], model, fit_size=9)[0][:, 0]
         rel = 100 * (f / np.nanmedian(f) - 1)
         print(
-            f"   {name:14s} scatter {robust_scatter(rel):.2f} %, lowest point "
+            f"   {name}: scatter {robust_scatter(rel):.2f} %, lowest point "
             f"{np.nanmin(rel):+.1f} %, highest {np.nanmax(rel):+.1f} %"
         )
     return flux, err
@@ -1387,7 +1395,7 @@ def aperture_budget(stamps, pos, lc, epsf, mag=20.0, half=20):
 
         b = ax[row, 1]
         at = np.arange(len(t))
-        b.bar(at, t["star (DN/s)"], color="C0", label="the star's own light (ePSF model)")
+        b.bar(at, t["star (DN/s)"], color="C0", label="starlight from our empirical PSF")
         b.bar(
             at,
             t["sky (DN/s)"],
@@ -1453,7 +1461,7 @@ def aperture_budget(stamps, pos, lc, epsf, mag=20.0, half=20):
     )
     save(fig, "7_aperture_budget")
     print(
-        "The ePSF was built from 15-pixel cutouts, so the star model ends 7.5 px from the centre: "
+        "Our empirical PSF was built from 15-pixel cutouts and ends 7.5 px from the centre: "
         "light beyond that counts as 'other'."
     )
     print(
@@ -1479,7 +1487,7 @@ def psf_changes(lc, ap_flux, pos, stamps):
     ax[0].set(
         xlabel="hours since the first exposure",
         ylabel="light within 1.5 px ÷ within 4 px (%)",
-        title="The PSF's sharpness changes",
+        title="Image sharpness from aperture fluxes",
     )
     det_x, det_y = pos[:, 0, 0] + stamps["x0"], pos[:, 0, 1] + stamps["y0"]
     sc = ax[1].scatter(det_x - det_x[0], det_y - det_y[0], c=lc["hours"], s=10, cmap="viridis")
@@ -1918,17 +1926,17 @@ def light_in_aperture(ref, rows, lc, stamps, pos, radius=4.0, min_peak=300, neig
 
 def white_dwarf(lc, stamps, pos, epsf):
     """The saturated white dwarf four ways: the two catalog fluxes, an aperture that uses every
-    recorded pixel, and a PSF fit that skips the pixels marked DO_NOT_USE."""
+    recorded pixel, and our empirical PSF fit that skips the pixels marked DO_NOT_USE."""
     near = np.s_[:, HALF - 3 : HALF + 4, HALF - 3 : HALF + 4]
     flagged = ((stamps["dq"][near] & DO_NOT_USE) > 0).reshape(len(stamps["dq"]), -1).any(axis=1)
     no_value = ~np.isfinite(stamps["sci"]) | ~np.isfinite(stamps["err"])
     ap, _ = aperture_light_curves(stamps, pos[:, :1], radii=(4.0,), bad=no_value)
     fit, fit_err = psf_light_curves(stamps, pos[:, :1], epsf, fit_size=9)
     curves = {
-        "Roman catalog, PSF flux": lc["psf_flux"][:, 0],
+        CATALOG_PSF_LABEL: lc["psf_flux"][:, 0],
         "Roman catalog, 0.4″ aperture": lc["aper04_flux"][:, 0],
         "4-px aperture, every recorded pixel used": ap[0, :, 0],
-        "PSF fit, DO_NOT_USE pixels skipped": fit[:, 0],
+        EMPIRICAL_PSF_LABEL: fit[:, 0],
     }
     fig, ax = plt.subplots(
         len(curves), 1, figsize=(10, 8), sharex=True, sharey=True, layout="constrained"
@@ -1973,7 +1981,7 @@ def white_dwarf(lc, stamps, pos, epsf):
         "the white dwarf."
     )
     print(
-        "Noise predicted for the PSF fit from the error array: "
+        "Noise predicted for our empirical PSF fit from the error array: "
         f"{100 * np.nanmedian(fit_err[:, 0] / fit[:, 0]):.2f} %."
     )
     return curves
@@ -2264,11 +2272,11 @@ def control_photometry(fs, ctl, stamps, cstamps, epsf):
             st, pos, roman_psf(fs, st, pos, verbose=False), bad=bad, grouper=grouper
         )
         out[key] = {
-            "Roman catalog: PSF flux": (c["psf_flux"][:, 0], c["psf_flux_err"][:, 0]),
+            CATALOG_PSF_LABEL: (c["psf_flux"][:, 0], c["psf_flux_err"][:, 0]),
             "Roman catalog: 0.4″ aperture": (c["aper04_flux"][:, 0], c["aper04_flux_err"][:, 0]),
             "our 3-px aperture": (ap[0, :, 0], ap_err[0, :, 0]),
-            "our PSF fit": (ours[0][:, 0], ours[1][:, 0]),
-            "PSF fit, Roman's model": (roman[0][:, 0], roman[1][:, 0]),
+            EMPIRICAL_PSF_LABEL: (ours[0][:, 0], ours[1][:, 0]),
+            ROMAN_MODEL_PSF_LABEL: (roman[0][:, 0], roman[1][:, 0]),
         }
     return out
 
