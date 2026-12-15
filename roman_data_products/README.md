@@ -45,7 +45,10 @@ filenames already in use retain their original names across the notebook's secti
 [Open Finding the Faint Stars That Roman's Catalogs Miss](find_faint_stars.ipynb).
 The notebook stacks the 216 LMC exposures, searches for stars below the single-exposure
 catalog limit, then measures their light curves. It uses two more filters to choose seven LMC
-stars as stand-ins for the predicted bulge white dwarfs.
+stars as stand-ins for the simulated bulge white dwarfs. The magnitude panels show the
+Lin & Daylan (2026) sample through its limit of $J_{\mathrm{AB}} = 25.91$, and the
+table's percentages refer to that sample. The notebook uses color ranges we calculated
+separately from model spectra and dust.
 
 Run the cells in order from this folder. The first run takes about six minutes on a laptop
 with `cache/catalog_rows.parquet`, `cache/stamps.npz` and `cache/roman_wfi_epsf_0420.asdf`

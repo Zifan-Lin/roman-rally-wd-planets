@@ -916,9 +916,9 @@ def noise(field, ex, stars, lc):
     return stars
 
 
-def white_dwarf_like(field, stars, predicted):
-    """Pick stars with predicted white dwarf colors and typical scatter at each magnitude."""
-    p = predicted.set_index("f146_low").reindex(np.floor(stars.mag * 4) / 4)
+def white_dwarf_like(field, stars, predicted, predicted_colors):
+    """Pick stars using model colors and compare their magnitudes to the simulated sample."""
+    p = predicted_colors.set_index("f146_low").reindex(np.floor(stars.mag * 4) / 4)
     ok = stars.clean & stars.twice & (stars.usable > 0.8)
     for band in FIELDS[field]["color_bands"]:
         ok &= stars[f"snr_{band}"] > 5
@@ -932,7 +932,7 @@ def white_dwarf_like(field, stars, predicted):
         picks.append(dict(star=k, asked=mag, blended=blended, similar=len(s)))
     picks = pd.DataFrame(picks).join(stars, on="star")
     picks["percent_brighter"] = np.interp(
-        picks.mag, predicted.f146_high, predicted.percent_of_white_dwarfs.cumsum()
+        picks.mag, predicted.j_ab_high, predicted.percent_of_white_dwarfs.cumsum()
     )
     picks["F087-F146"] = picks.F087 - picks.mag
     picks["F062-F146"] = picks.F062 - picks.mag
@@ -1023,7 +1023,7 @@ def picks_table(picks):
             "F062 − F146": picks["F062-F146"].round(2),
             "Scatter (%)": (100 * picks.scatter).round(1),
             "5σ dip in one exposure (%)": (500 * picks.scatter).round().astype(int),
-            "Predicted white dwarfs brighter (%)": picks.percent_brighter.round().astype(int),
+            "Simulated white dwarfs brighter (%)": picks.percent_brighter.round().astype(int),
         }
     )
 
@@ -1084,11 +1084,29 @@ BLUE, ORANGE, GREEN, GREY = "#257de0", "#f47230", "#00b894", "#8a8a8a"
 
 
 def _prediction_panel(ax, predicted):
-    ax.bar(predicted.f146_low + 0.125, predicted.percent_of_white_dwarfs, 0.23, color=GREY)
+    ax.bar(
+        predicted.j_ab_low,
+        predicted.percent_of_white_dwarfs,
+        width=predicted.j_ab_high - predicted.j_ab_low,
+        align="edge",
+        color=GREY,
+        edgecolor="white",
+        linewidth=0.5,
+    )
+    cutoff = predicted.j_ab_high.iloc[-1]
+    ax.axvline(cutoff, color="black", linestyle="--", linewidth=1)
+    ax.annotate(
+        "simulation\nstops here",
+        (cutoff, 1),
+        xycoords=ax.get_xaxis_transform(),
+        xytext=(5, -5),
+        textcoords="offset points",
+        va="top",
+    )
     ax.set(
-        xlabel="F146 magnitude",
+        xlabel=r"F146 magnitude (white dwarfs: $J_{\mathrm{AB}}$, about 0.1 mag brighter)",
         ylabel="% per 0.25 mag",
-        title="Predicted white dwarfs in Roman's bulge fields",
+        title="Simulated white dwarfs in Roman's bulge fields (Lin & Daylan 2026)",
     )
 
 
@@ -1296,19 +1314,19 @@ def plot_light_curve_noise(field, stars, predicted, picks):
     rp.save(fig, "4_light_curve_noise")
 
 
-def plot_colors(field, stars, predicted, picks):
+def plot_colors(field, stars, predicted_colors, picks):
     fig, ax = plt.subplots(1, 2, figsize=(12, 6.5), sharey=True, layout="constrained")
     for a, band in zip(ax, FIELDS[field]["color_bands"], strict=True):
         s = outside_bright_areas(stars) & (stars[f"snr_{band}"] > 5)
         a.plot((stars[band] - stars.mag)[s], stars.mag[s], ".", ms=2, c=GREY, label="LMC stars")
         prefix = f"{band.lower()}_minus_f146_p"
         a.fill_betweenx(
-            predicted.f146_low + 0.125,
-            predicted[prefix + "5"],
-            predicted[prefix + "95"],
+            predicted_colors.f146_low + 0.125,
+            predicted_colors[prefix + "5"],
+            predicted_colors[prefix + "95"],
             color=BLUE,
             alpha=0.2,
-            label="Predicted bulge white dwarfs (5th–95th percentile)",
+            label="Modeled bulge white dwarf colors (5th–95th percentile)",
         )
         a.plot(
             picks[f"{band}-F146"],
