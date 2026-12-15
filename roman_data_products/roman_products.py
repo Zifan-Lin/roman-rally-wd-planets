@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import s3fs
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import EarthLocation, SkyCoord
 from astropy.nddata import NDData
 from astropy.stats import sigma_clipped_stats
 from astropy.table import QTable, Table
@@ -718,7 +718,7 @@ def color_image(fs, bands=(("f184", "006035"), ("f106", "003035"), ("f062", "002
     save(fig, "3_three_color")
 
 
-# ---------------------------------------------------------------- 2.2 light curves from the catalogs
+# -------------------------------------------------------------- 2.2 light curves from the catalogs
 def _one_catalog(fs, n):
     path = SERIES.format(level="L4", n=n) + "_cat.parquet"
     with fs.open(path, "rb", block_size=4 * 1024**2) as handle:
@@ -941,6 +941,124 @@ def aperture_light_curves(stamps, pos, radii=RADII, bad=None):
         for k, r in enumerate(radii):
             print(f"   r = {r:g} px: {100 * np.isnan(flux[k, :, 1:]).mean():.1f} %")
     return flux, err
+
+
+def sky_background(stamps, pos, lc):
+    """Compare local and stamp-wide sky estimates and illustrate how the sky is measured."""
+    comparison = 1 + np.argmin(np.abs(lc["stars"].mag.to_numpy()[1:] - 20))
+    stars = [0, comparison]
+    names = ["White dwarf ring", f"F146 = {lc['stars'].mag.iloc[comparison]:.2f} star ring"]
+    methods = ("Mean", "Clipped median", "Most common value")
+    bad = bad_pixels(stamps)
+    mid = len(bad) // 2
+    mode = MMMBackground()
+    stamp_sky = []
+    ring_sky = []
+    for i, sci in enumerate(stamps["sci"]):
+        image = np.where(bad[i], np.nan, sci)
+        stamp_sky.append(sky_level(image))
+        estimates = []
+        for centre in pos[i, stars]:
+            pixels = CircularAnnulus(centre, *BACKGROUND).to_mask(method="center").get_values(image)
+            pixels = pixels[np.isfinite(pixels)]
+            estimates.append([pixels.mean(), sky_level(pixels), mode(pixels)])
+        ring_sky.append(estimates)
+
+    ring_sky = np.array(ring_sky)
+    stamp_sky = np.array(stamp_sky)
+    levels = np.column_stack((ring_sky.reshape(len(bad), -1), stamp_sky))
+    summary = [
+        f"{median:.2f} ({scatter:.2f})"
+        for median, scatter in zip(
+            np.median(levels, axis=0), robust_scatter(levels, axis=0), strict=True
+        )
+    ]
+    table = pd.DataFrame(
+        [summary[:3], summary[3:6], ["–", summary[6], "–"]],
+        index=[*names, "Whole stamp"],
+        columns=methods,
+    )
+    print("Sky level (DN/s per pixel), median over exposures (robust scatter)")
+    print(table.to_string())
+    for star, name in zip(stars, ("white dwarf", names[1].removesuffix(" ring")), strict=True):
+        aperture_flux, _ = aperture_light_curves(
+            stamps, pos[:, star : star + 1], radii=(3.0,), bad=bad
+        )
+        percent = 100 * 0.1 * np.pi * 3**2 / np.nanmedian(aperture_flux)
+        print(f"0.1 DN/s per pixel of sky error in a 3-px aperture, {name}   {percent:.2f}%")
+
+    image = np.where(bad[mid], np.nan, stamps["sci"][mid])
+    centre = pos[mid, 0]
+    x, y = np.round(centre).astype(int)
+    pixels = CircularAnnulus(centre, *BACKGROUND).to_mask(method="center").get_values(image)
+    pixels = pixels[np.isfinite(pixels)]
+    fig, ax = plt.subplots(
+        1,
+        3,
+        figsize=(16, 4.3),
+        layout="constrained",
+        width_ratios=(1.15, 1.1, 1.45),
+        gridspec_kw={"wspace": 0.11},
+    )
+    cutout = image[y - 30 : y + 31, x - 30 : x + 31]
+    masked_color = "#c75b99"
+    sky_cmap = plt.get_cmap("gray").with_extremes(bad=masked_color)
+    shown = ax[0].imshow(
+        cutout,
+        extent=(-30.5, 30.5, -30.5, 30.5),
+        cmap=sky_cmap,
+        vmin=1.5,
+        vmax=8,
+        interpolation="nearest",
+    )
+    offset = centre - [x, y]
+    ax[0].add_patch(Circle(offset, 3, fill=False, ec="C0", label="3-px aperture"))
+    for radius in BACKGROUND:
+        ax[0].add_patch(Circle(offset, radius, fill=False, ec="C1", ls="--"))
+    ax[0].legend(
+        handles=[
+            ax[0].patches[0],
+            Line2D([], [], color="C1", ls="--", label="12–20 px sky ring"),
+            Patch(facecolor=masked_color, label="Masked pixel"),
+        ],
+        loc="upper right",
+        fontsize=9,
+    )
+    ax[0].set(title="White dwarf in the middle exposure", xlabel="x (px)", ylabel="y (px)")
+    fig.colorbar(
+        shown,
+        ax=ax[0],
+        label="Count rate (DN/s per pixel)",
+        shrink=0.8,
+        extend="both",
+        ticks=(2, 4, 6, 8),
+    )
+
+    low, high = np.percentile(pixels, (0, 98))
+    ax[1].hist(pixels, bins=np.linspace(low, high, 50), color="0.8")
+    for value, method, color, style in zip(
+        ring_sky[mid, 0], methods, ("C3", "C0", "C2"), ("-", "--", "-."), strict=True
+    ):
+        ax[1].axvline(value, color=color, ls=style, label=f"{method} ({value:.2f})")
+    ax[1].set(
+        title="White dwarf's ring in that exposure",
+        xlabel="Count rate (DN/s per pixel)",
+        ylabel="Pixel count",
+    )
+    ax[1].legend(fontsize=9, title="Brightest 2% off scale", title_fontsize=9)
+
+    hours = lc["hours"]
+    ax[2].plot(hours, ring_sky[:, 0, 1], color="C0", label=names[0])
+    ax[2].plot(hours, ring_sky[:, 1, 1], color="C2", label=names[1])
+    ax[2].plot(hours, stamp_sky, color="0.35", ls="--", label="Whole stamp")
+    ax[2].set(
+        title="Sky from the clipped median",
+        xlabel="Hours since first exposure",
+        ylabel="Count rate (DN/s per pixel)",
+    )
+    ax[2].legend(loc="center right", fontsize=9)
+    save(fig, "4_sky_background")
+    return table
 
 
 def build_psf(stamps, lc, pos, oversampling=2):
@@ -2052,6 +2170,206 @@ def without_neighbours(rows, lc, stamps, pos, epsf, radius=4.0, within=25):
     return before, after
 
 
+# The central 91 × 91 pixels contain the white dwarf and its sky ring in every exposure.
+_SEARCH_CROP_START = HALF - 45
+_SEARCH_CROP = np.s_[_SEARCH_CROP_START : HALF + 46, _SEARCH_CROP_START : HALF + 46]
+
+
+def search_light_curve(rows, lc, stamps, pos, roman_psf):
+    """Subtract neighbours, fit the white dwarf and save its normalized light curve."""
+    n = len(lc["stems"])
+    coordinates = ["ra_psf", "dec_psf", "x_psf", "y_psf"]
+    catalogues = rows.dropna(subset=coordinates).groupby("stem", sort=False)
+    middle = catalogues.get_group(lc["stems"][n // 2])
+    white_dwarf = lc["stars"].iloc[0]
+    separation = distance(middle, white_dwarf.ra_psf, white_dwarf.dec_psf) / PIXEL
+    neighbours = middle.loc[(separation > 2) & (separation < 25), ["ra_psf", "dec_psf"]]
+    print(f"{len(neighbours)} catalogued neighbours 2–25 px from the white dwarf")
+
+    fit_neighbours = psf_photometry(roman_psf, 5)
+    fit_star = psf_photometry(roman_psf, 9)
+    model = roman_psf.copy()
+    bad = bad_pixels(stamps)
+    raw_flux, clean_flux, fit_error, raw_sky, clean_sky, masked, unsaturated_flux = np.empty((7, n))
+    cleaned = np.empty((n, 91, 91))
+    for i, stem in enumerate(lc["stems"]):
+        catalog = catalogues.get_group(stem)
+        xy = np.array([fixed_pixel(catalog, ra, dec) for ra, dec in neighbours.to_numpy()])
+        xy -= [stamps["x0"][i], stamps["y0"][i]]
+        image, error, dq = (stamps[key][i] for key in ("sci", "err", "dq"))
+        x, y = pos[i, 0]
+        star = QTable({"x": [x], "y": [y]})
+
+        raw = fit_star(image, mask=bad[i], error=error, init_params=star)
+        raw_flux[i], raw_sky[i] = raw["flux_fit"][0], raw["local_bkg"][0]
+        fit_neighbours(
+            image, mask=bad[i], error=error, init_params=QTable({"x": xy[:, 0], "y": xy[:, 1]})
+        )
+        clean = fit_neighbours.make_residual_image(image, psf_shape=(49, 49))
+        cleaned[i] = clean[_SEARCH_CROP]
+        fit = fit_star(clean, mask=bad[i], error=error, init_params=star)
+        clean_flux[i], fit_error[i], clean_sky[i] = (
+            fit["flux_fit"][0],
+            fit["flux_err"][0],
+            fit["local_bkg"][0],
+        )
+        without_saturated = fit_star(
+            clean, mask=bad[i] | ((dq & SATURATED) > 0), error=error, init_params=star
+        )
+        unsaturated_flux[i] = without_saturated["flux_fit"][0]
+
+        box = np.s_[round(y) - 4 : round(y) + 5, round(x) - 4 : round(x) + 5]
+        yy, xx = np.mgrid[box]
+        model.x_0, model.y_0, model.flux = x, y, 1
+        light = model(xx, yy)
+        masked[i] = 100 * light[(dq[box] & DO_NOT_USE) > 0].sum() / light.sum()
+
+    flag = masked > 5
+    median_flux = np.nanmedian(clean_flux)
+    flux = clean_flux / median_flux
+    fit_error /= median_flux
+    scatter = robust_scatter(flux)
+    predicted = np.nanmedian(fit_error)
+    extra = np.sqrt(max(0, scatter**2 - predicted**2))
+    flux_err = np.hypot(fit_error, extra)
+    z = (flux - 1) / flux_err
+
+    descriptions = (
+        "Roman's PSF model before neighbour subtraction",
+        "Neighbours subtracted first",
+        "Unflagged exposures only after subtraction",
+        "SATURATED pixels also skipped (test only)",
+    )
+    stats = []
+    for values in (raw_flux, clean_flux, clean_flux[~flag], unsaturated_flux):
+        percent = 100 * (values / np.nanmedian(values) - 1)
+        stats.append(
+            [
+                f"{robust_scatter(percent):.2f}",
+                f"{np.nanmin(percent):+.2f}",
+                f"{np.nanmax(percent):+.2f}",
+                np.count_nonzero(np.abs(percent) > 3),
+            ]
+        )
+    table = pd.DataFrame(
+        stats,
+        index=descriptions,
+        columns=("Scatter (%)", "Lowest (%)", "Highest (%)", "Points beyond ±3%"),
+    )
+    print(table.to_string())
+    print(
+        f"Sky in the ring (DN/s per pixel) fell from {np.median(raw_sky):.2f} to "
+        f"{np.median(clean_sky):.2f}. Its scatter fell from {robust_scatter(raw_sky):.2f} "
+        f"to {robust_scatter(clean_sky):.2f}."
+    )
+    print(f"The white dwarf's flux rose by {100 * np.nanmedian(clean_flux / raw_flux - 1):.2f}%.")
+    print(f"{flag.sum()} of {n} exposures flagged.")
+    if flag.any() and (~flag).any():
+        offset = 100 * (np.nanmedian(flux[flag]) - np.nanmedian(flux[~flag]))
+        print(f"Median flux difference, flagged minus unflagged   {offset:+.2f}%")
+    print(
+        f"Fit error {100 * predicted:.2f}%, extra term {100 * extra:.2f}%, "
+        f"median total error {100 * np.nanmedian(flux_err):.2f}%."
+    )
+    print(f"Deepest point is {abs(np.nanmin(z)):.1f} error bars low.")
+    print(f"False alarms at 5 error bars   {np.count_nonzero(z < -5)}")
+
+    times = Time(
+        lc["mjd"],
+        format="mjd",
+        scale="utc",
+        location=EarthLocation.from_geocentric(0, 0, 0, unit="m"),
+    )
+    travel_time = times.light_travel_time(WD, kind="barycentric", ephemeris="builtin")
+    curve = pd.DataFrame(
+        dict(
+            bjd_tdb=(times.tdb + travel_time).jd,
+            flux=flux,
+            flux_err=flux_err,
+            masked_light_percent=masked,
+            flag=flag,
+        )
+    )
+    curve.to_csv(CACHE / "white_dwarf_light_curve.csv", index=False)
+    print(f"Saved {len(curve)} exposures to {CACHE / 'white_dwarf_light_curve.csv'}")
+    return dict(curve=curve, cleaned=cleaned, sky=clean_sky, median_flux=median_flux)
+
+
+def transit_recovery(lc, stamps, pos, roman_psf, search):
+    """Measure how often a transit in one exposure crosses the five-error-bar threshold."""
+    depths = np.array([0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.10])
+    curve = search["curve"]
+    flux = curve["flux"].to_numpy()
+    flux_err = curve["flux_err"].to_numpy()
+    flag = curve["flag"].to_numpy()
+    cleaned = search["cleaned"]
+    crop = (slice(None), *_SEARCH_CROP)
+    error = stamps["err"][crop]
+    bad = bad_pixels({key: stamps[key][crop] for key in ("sci", "err", "dq")})
+    fit_star = psf_photometry(roman_psf, 9)
+    injected_flux = np.empty((len(depths), len(curve)))
+    for i, (x, y) in enumerate(pos[:, 0] - _SEARCH_CROP_START):
+        box = np.s_[round(y) - 10 : round(y) + 11, round(x) - 10 : round(x) + 11]
+        signal = cleaned[i][box] - search["sky"][i]
+        star = QTable({"x": [x], "y": [y]})
+        for j, depth in enumerate(depths):
+            image = cleaned[i].copy()
+            image[box] -= depth * signal
+            fit = fit_star(image, mask=bad[i], error=error[i], init_params=star)
+            injected_flux[j, i] = fit["flux_fit"][0]
+
+    normalized = injected_flux / search["median_flux"]
+    recovered = 100 * (1 - normalized / flux)
+    found = (normalized - 1) / flux_err < -5
+    recovery = pd.DataFrame(
+        {
+            "Injected depth (%)": 100 * depths,
+            "Median recovered depth (%)": np.median(recovered, axis=1),
+            "Found (%)": 100 * found.mean(axis=1),
+            "Found unflagged (%)": 100 * found[:, ~flag].mean(axis=1) if (~flag).any() else np.nan,
+            "Found flagged (%)": 100 * found[:, flag].mean(axis=1) if flag.any() else np.nan,
+        }
+    )
+    print("\nSingle-exposure transit recovery")
+    print(recovery.to_string(index=False, float_format=lambda value: f"{value:.2f}"))
+
+    fig, ax = plt.subplots(1, 2, figsize=(14, 4.7), layout="constrained", width_ratios=(2.15, 1))
+    hours = lc["hours"]
+    relative = 100 * (flux - 1)
+    for use, color, label in ((~flag, "0.2", "Unflagged"), (flag, "C3", "Flagged")):
+        ax[0].errorbar(
+            hours[use],
+            relative[use],
+            100 * flux_err[use],
+            fmt=".",
+            ms=5,
+            elinewidth=0.6,
+            color=color,
+            label=label,
+        )
+    ax[0].axhline(0, color="0.75", lw=0.8)
+    ax[0].axhline(
+        -500 * np.nanmedian(flux_err), color="C0", ls="--", label="5 typical error bars low"
+    )
+    ax[0].set(
+        title="White dwarf fit with Roman's PSF model",
+        xlabel="Hours since first exposure",
+        ylabel="Flux relative to median (%)",
+    )
+    ax[0].legend(loc="upper right", ncols=3, fontsize=9)
+    ax[0].margins(y=0.15)
+    ax[1].plot(recovery["Injected depth (%)"], recovery["Found (%)"], "o-", color="C0")
+    ax[1].set(
+        title="Recovery in one 66 s exposure",
+        xlabel="Injected transit depth (%)",
+        ylabel="Exposures with a detection (%)",
+        xticks=100 * depths,
+        ylim=(-5, 105),
+    )
+    save(fig, "8_search_light_curve")
+    return recovery
+
+
 # ---------------------------------------------------------------- 3. control stars
 # Catalog values are copied from the catalogs named in `source`. `roman` lists the sources to
 # follow, at their PSF positions in Roman's exposure-109 catalog; `pixel` is the same position on
@@ -2844,7 +3162,9 @@ def more_control_check(ctl, group, phot, *, verbose=True):
         print("\nAdditional targets: robust scatter per 66 s exposure and error-array prediction")
         print(scatter.replace({"target": labels}).round(2).to_string(index=False))
         if not comparisons.empty:
-            print("\nOGLE I-band templates fitted to Roman F146 (positive shift means Roman is later)")
+            print(
+                "\nOGLE I-band templates fitted to Roman F146 (positive shift means Roman is later)"
+            )
             print(
                 comparisons.replace({"target": labels}).round(2).to_string(index=False, na_rep="—")
             )
@@ -3076,9 +3396,7 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
     heights = []
     for key in keys:
         heights += [0.6] + ([1.05] if variable else []) + [1.0] * len(phot[key])
-    figsize = (
-        (14.5, 0.99 * sum(heights) + 1.8) if variable else (9.0, 0.78 * sum(heights) + 1.35)
-    )
+    figsize = (14.5, 0.99 * sum(heights) + 1.8) if variable else (9.0, 0.78 * sum(heights) + 1.35)
     fig = plt.figure(figsize=figsize, layout="constrained")
     grid = fig.add_gridspec(len(heights), len(widths), height_ratios=heights, width_ratios=widths)
     row = 0

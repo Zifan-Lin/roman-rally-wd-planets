@@ -31,7 +31,7 @@ Run `python prepare_more_controls.py` once before the control-loading cell in se
 | 1.1–1.6 · Archive, one exposure, catalogs, coadds and color image | A few minutes | Same |
 | 2.2 · Read 216 exposure catalogs and plot the white dwarf | About 5 minutes | Seconds (`cache/catalog_rows.parquet`, 25 MB) |
 | 2.3 · Cut a 40″ box from each of 216 calibrated images | About 15 minutes, resumes if interrupted | Seconds (`cache/stamps.npz`, about 350 MB) |
-| 2.4–2.9 · Aperture and PSF photometry, comparisons and diagnostics | A few minutes, plus a 67 MB download of Roman's PSF model in section 2.5 | A few minutes (`cache/roman_wfi_epsf_0420.asdf`) |
+| 2.4–2.10 · Aperture and PSF photometry, diagnostics and the search light curve (`cache/white_dwarf_light_curve.csv`) | A few minutes, plus a 67 MB download of Roman's PSF model in section 2.5 | A few minutes (`cache/roman_wfi_epsf_0420.asdf`). The sky and transit recovery cells take under a minute. |
 | `prepare_more_controls.py` · Prepare catalogs, stamps and PSFs for six control stars | Still awaiting a timing on the Nexus. Resumes if interrupted. | Reuses `cache/more_control_rows.parquet`, `cache/more_control_stamps.npz`, `cache/roman_wfi_epsf_0366.asdf` and `cache/roman_wfi_epsf_0429.asdf` |
 | 3 · Read the 216 catalogs around the three original controls | A few minutes | Seconds (`cache/control_rows.parquet`, under 1 MB) |
 | 3 · Cut 61 × 61 pixel boxes around two original controls from the 216 images | About 10–15 minutes, resumes if interrupted | Seconds (`cache/control_stamps.npz`, 19 MB) |
