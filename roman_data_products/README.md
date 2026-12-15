@@ -29,6 +29,7 @@ calls.
 | 9: read the 216 catalogs again, near the three control targets | a few minutes | seconds (`cache/control_rows.parquet`, under 1 MB) |
 | 9: cut 61 × 61 px boxes around two control stars from the 216 calibrated images | about 10-15 minutes; resumes if interrupted | seconds (`cache/control_stamps.npz`, 19 MB) |
 | 9: control-star photometry and figures | about a minute | same |
+| `prepare_more_controls.py`: prepare catalogs, fixed-position stamps and PSFs for six more control stars | not yet timed on the Nexus; resumes if interrupted | reuses `cache/more_control_rows.parquet`, `cache/more_control_stamps.npz`, `cache/roman_wfi_epsf_0366.asdf` and `cache/roman_wfi_epsf_0429.asdf` |
 
 Figures are saved in `figures/`. Both `cache/` and `figures/` stay out of git. Delete a file in
 `cache/` to read it again from the archive.
