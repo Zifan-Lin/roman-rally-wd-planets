@@ -9,9 +9,9 @@ A planet passing in front of one can hide most or all of its light, but only for
 minutes. The Nancy Grace Roman Space Telescope's survey of the Galactic bulge will watch
 thousands of white dwarfs for these dips.
 
-These three notebooks were made for the Roman Rally (December 2026). They use real Roman
-data from the telescope's first months. Each one gives you a scoring machine and a
-deliberately weak starting solution. Your job is to write a better one.
+The three Roman Rally notebooks (December 2026) use real Roman data from the telescope's
+first months. Each one gives you a scoring machine and a deliberately weak starting
+solution. Your job is to write a better one.
 
 ## The notebooks
 
@@ -20,17 +20,17 @@ deliberately weak starting solution. Your job is to write a better one.
 | [`01_planet_hunt.ipynb`](01_planet_hunt.ipynb) | Measure how precise Roman's light curves are, see a planet larger than its star, then write your own planet search. **Challenge 1:** one night of real stars from the Large Magellanic Cloud. **Challenge 2:** a full survey season of a white dwarf in the bulge. |
 | [`02_colors_and_motion.ipynb`](02_colors_and_motion.ipynb) | Pick out white dwarfs by color and motion. **Challenge 1:** calibrate Roman against Hubble's standard stars. **Challenge 2:** measure how fast three nearby white dwarfs move across the sky. |
 | [`03_raw_images_to_light_curve.ipynb`](03_raw_images_to_light_curve.ipynb) | Turn 216 raw Roman images of a real white dwarf into a light curve, and find out how a few bad pixels can fake a planet. Your light curve can then be searched in Notebook 1. |
+| [From Roman Data Products to Reliable Stellar Light Curves](roman_data_products/explore_roman_products.ipynb) | Guided tutorial on the Roman Research Nexus. Explore Roman data products, build a white dwarf light curve from 216 exposures, and test photometry on nine control stars. |
 
-The notebooks are independent; start with any of them. Notebook 1 is the main planet hunt.
+You can start with any of the three Rally notebooks. Notebook 1 is the main planet hunt.
 
-The folder [`roman_data_products/`](roman_data_products/) holds a separate, longer notebook,
-not a Rally challenge: a tour of Roman's data products and a comparison of ways to get the most
-precise light curve from the calibrated images. It runs on the Roman Research Nexus.
+The [tutorial setup guide](roman_data_products/README.md) covers running on the Nexus and
+preparing the control-star data.
 
 ## Getting started
 
-You need Python 3 with numpy, pandas, matplotlib and astropy. The notebooks have been
-tested with Python 3.11 and 3.12.
+The three Rally notebooks need Python 3 with numpy, pandas, matplotlib and astropy. They
+have been tested with Python 3.11 and 3.12.
 
 **On your own computer**
 
@@ -45,13 +45,13 @@ If you use conda, `conda install numpy pandas matplotlib astropy jupyterlab` wor
 
 **On the Roman Research Nexus**
 
-Log in, open a terminal, and run the `git clone` line above. Then open the notebooks from
+Log in, open a terminal, and run the `git clone` line above. Then open the Rally notebooks from
 the file browser. If a package is missing, run `pip install -r requirements.txt` in the
 terminal. Notebook 3 has one extra cell
 that reads a full Roman exposure straight from the public archive; it runs only on the
 Nexus. Elsewhere, skip it.
 
-Keep the `rally_data` folder next to the notebooks: they read their data from it.
+Keep the `rally_data` folder next to the Rally notebooks so they can read their data.
 
 ## How the challenges work
 
