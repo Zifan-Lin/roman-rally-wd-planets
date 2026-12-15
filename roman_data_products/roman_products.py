@@ -28,6 +28,7 @@ from astropy.time import Time
 from astropy.timeseries import LombScargle
 from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
+from matplotlib.patches import Circle
 from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
 from photutils.background import LocalBackground, MMMBackground
 from photutils.psf import (
@@ -1567,21 +1568,20 @@ def sky_noise(stamps, radius=3.0, n=150):
 
 # ---------------------------------------------------------------- 8. the white dwarf
 def bad_pixel_map(stamps, pos, lc, radius=4.0):
-    """How often each detector pixel along the white dwarf's path is DO_NOT_USE, and how many
-    such pixels fall inside its aperture in each exposure."""
+    """Map permanent flags along the white dwarf's path and count bad pixels in its aperture."""
     n = len(stamps["sci"])
     tx, ty = pos[:, 0, 0] + stamps["x0"], pos[:, 0, 1] + stamps["y0"]
     x_lo, x_hi = int(tx.min()) - 12, int(tx.max()) + 13
     y_lo, y_hi = int(ty.min()) - 12, int(ty.max()) + 13
-    flagged = np.zeros((y_hi - y_lo, x_hi - x_lo))
-    combos = {"always": {}, "sometimes": {}}
-    for i in range(n):
-        sub = stamps["dq"][i][
-            y_lo - stamps["y0"][i] : y_hi - stamps["y0"][i],
-            x_lo - stamps["x0"][i] : x_hi - stamps["x0"][i],
+    flags = np.stack(
+        [
+            dq[y_lo - y : y_hi - y, x_lo - x : x_hi - x]
+            for dq, x, y in zip(stamps["dq"], stamps["x0"], stamps["y0"], strict=True)
         ]
-        flagged += (sub & DO_NOT_USE) > 0
-    frac = flagged / n
+    )
+    flagged = np.count_nonzero(flags & DO_NOT_USE, axis=0)
+    kinds = bad_pixel_kinds(np.bitwise_and.reduce(flags, axis=0))
+    combos = {"always": {}, "sometimes": {}}
     yy, xx = np.indices(stamps["sci"].shape[1:])
     inside = np.array(
         [
@@ -1594,20 +1594,39 @@ def bad_pixel_map(stamps, pos, lc, radius=4.0):
         ]
     )
     i = int(np.argmax(inside))  # an exposure with bad pixels under the star, to read their flags
-    sub = stamps["dq"][i][
-        y_lo - stamps["y0"][i] : y_hi - stamps["y0"][i],
-        x_lo - stamps["x0"][i] : x_hi - stamps["x0"][i],
-    ]
-    for kind, sel in (("always", frac == 1), ("sometimes", (frac > 0) & (frac < 1))):
+    sub = flags[i]
+    always, sometimes = flagged == n, (flagged > 0) & (flagged < n)
+    for kind, sel in (("always", always), ("sometimes", sometimes)):
         for v in sub[sel & ((sub & DO_NOT_USE) > 0)]:
             key = " + ".join(flag_names(v))
             combos[kind][key] = combos[kind].get(key, 0) + 1
-    fig, ax = plt.subplots(1, 2, figsize=(14, 5), layout="constrained", width_ratios=(1, 1.4))
+    distance = np.hypot(tx - 2353, ty - 2345)
+    closest = np.argmin(distance)
+    flux = lc["aper04_flux"][:, 0]
+    low = flux / np.nanmedian(flux) < 0.97
+
+    fig, ax = plt.subplots(1, 2, figsize=(14, 6), layout="constrained", width_ratios=(1, 1.4))
     ext = (x_lo - 0.5, x_hi - 0.5, y_lo - 0.5, y_hi - 0.5)
-    im = ax[0].imshow(frac, cmap="Reds", vmin=0, vmax=1, extent=ext)
+    colors = ListedColormap([color for _, _, color in BAD_PIXEL_KINDS])
+    ax[0].imshow(
+        np.ma.masked_less(kinds, 0),
+        cmap=colors,
+        vmin=-0.5,
+        vmax=colors.N - 0.5,
+        extent=ext,
+        interpolation="nearest",
+    )
     sc = ax[0].scatter(tx, ty, c=lc["hours"], s=6, cmap="viridis")
-    fig.colorbar(im, ax=ax[0], label="share of exposures flagged DO_NOT_USE", shrink=0.8)
+    ax[0].add_patch(Circle((tx[closest], ty[closest]), 4, fill=False, edgecolor="k", lw=1))
     fig.colorbar(sc, ax=ax[0], label="hours", shrink=0.8)
+    handles = [
+        Line2D([], [], marker="s", ls="", ms=7, color=color, label=f"{label}: {count}")
+        for k, (label, _, color) in enumerate(BAD_PIXEL_KINDS)
+        if (count := np.count_nonzero(kinds == k))
+    ]
+    ax[0].legend(
+        handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.18), ncols=2, fontsize=9
+    )
     ax[0].set(
         title="Bad pixels along the white dwarf's path", xlabel="detector x", ylabel="detector y"
     )
@@ -1618,8 +1637,8 @@ def bad_pixel_map(stamps, pos, lc, radius=4.0):
         ylabel="pixels",
     )
     save(fig, "8_bad_pixel_map")
-    for kind in ("always", "sometimes"):
-        count = int((frac == 1).sum() if kind == "always" else ((frac > 0) & (frac < 1)).sum())
+    for kind, sel in (("always", always), ("sometimes", sometimes)):
+        count = int(sel.sum())
         label = "every exposure" if kind == "always" else "only some exposures"
         print(
             f"Pixels in this box flagged DO_NOT_USE in {label}: {count}."
@@ -1630,6 +1649,10 @@ def bad_pixel_map(stamps, pos, lc, radius=4.0):
     print(
         f"The white dwarf's {radius:g}-px aperture holds a DO_NOT_USE pixel in "
         f"{int((inside > 0).sum())} of {n} exposures."
+    )
+    print(
+        f"Roman's 0.4″ aperture flux is more than 3 % below its median in {low.sum()} exposures. "
+        f"In {np.count_nonzero(low & (distance <= 4))} of those, pixel (2353, 2345) is within 4 px."
     )
 
 
@@ -1929,17 +1952,18 @@ def white_dwarf(lc, stamps, pos, epsf):
             label="DO_NOT_USE pixel within 3 px",
         )
         a.axhline(0, c="0.6", lw=0.8)
+        caption = name.replace("every recorded pixel used", "flags ignored")
         a.text(
             0.01,
             0.08,
-            f"{name}: scatter {robust_scatter(rel):.2f} %, lowest point {np.nanmin(rel):+.1f} %",
+            f"{caption}: scatter {robust_scatter(rel):.2f} %, lowest point {np.nanmin(rel):+.1f} %",
             transform=a.transAxes,
             fontsize=10,
             bbox=dict(fc="w", ec="0.7"),
         )
     ax[0].legend(loc="upper right", fontsize=9)
     ax[0].set(
-        ylim=(-12, 6), title=f"The white dwarf (F146 = {lc['stars'].mag[0]:.2f}, core saturated)"
+        ylim=(-12, 10), title=f"The white dwarf (F146 = {lc['stars'].mag[0]:.2f}, core saturated)"
     )
     ax[-1].set_xlabel("hours since the first exposure, 17 November 2026")
     fig.supylabel("brightness − median (%)")
@@ -1996,9 +2020,8 @@ def without_neighbours(rows, lc, stamps, pos, epsf, radius=4.0, within=25):
 # ---------------------------------------------------------------- 9. three control targets
 # Catalog values are copied from the catalogs named in `source`. `roman` lists the sources to
 # follow, at their PSF positions in Roman's exposure-109 catalog; `pixel` is the same position on
-# WFI13 in exposure 109. Predicted times are UTC on 17 November 2026. They come from refitting
-# OGLE's own I-band photometry at the catalog period; ± is the 1σ uncertainty of that prediction.
-# (OGLE's catalog epochs give times 14-16 min earlier.)
+# WFI13 in exposure 109. Predicted times are UTC on 17 November 2026 and come from fits to
+# OGLE's I-band photometry.
 CONTROLS = {
     "constant": dict(
         label="constant star",
@@ -2022,9 +2045,33 @@ CONTROLS = {
         f146=20.50,
         pixel=(1732, 1828),
         roman=[(80.509385, -69.781753)],
-        event="predicted maximum",
-        events=("17:19", "18:55", "20:31", "22:07"),
-        event_err_min=11,
+        event_err_min=5,
+        # Weighted 3-harmonic magnitude fits to OGLE I-band photometry, with coefficients
+        # (cos, sin) for each harmonic phased to the first predicted maximum. The common
+        # magnitude zero point cancels when normalizing the flux.
+        # https://www.astrouw.edu.pl/ogle/ogle4/OCVS/lmc/dsct/phot/I/OGLE-LMC-DSCT-01402.dat
+        solutions={
+            "A": dict(
+                period_h=1.598297578149,
+                events=("17:04", "18:40", "20:16", "21:52"),
+                first_max_utc=17.067340000,
+                coefficients=(
+                    (-0.054899763, 0.000896992),
+                    (-0.027020083, -0.010421299),
+                    (0.000086080, 0.006648528),
+                ),
+            ),
+            "B": dict(
+                period_h=1.598283971494,
+                events=("17:30", "19:06", "20:42", "22:18"),
+                first_max_utc=17.499960278,
+                coefficients=(
+                    (-0.053826153, -0.023223651),
+                    (-0.016883509, 0.004472943),
+                    (-0.008472857, 0.004759287),
+                ),
+            ),
+        },
     ),
     "binary": dict(
         label="eclipsing binary",
@@ -2277,10 +2324,14 @@ def constant_star_check(ctl, curves):
 
 def pulsator_check(ctl, curves):
     """For the δ Scuti star and each method: the Lomb-Scargle period, the peak-to-peak amplitude
-    and maxima times of a 3-harmonic Fourier fit at that period, and the scatter around it."""
+    and maxima times of a 3-harmonic Fourier fit, the scatter around it, and the mean offset
+    from each OGLE prediction."""
     t = ctl["utc"]
     p = CONTROLS["pulsator"]
-    predicted = np.array([_hours(e) for e in p["events"]])
+    w = p["event_err_min"]
+    predicted = {
+        label: np.array([_hours(e) for e in sol["events"]]) for label, sol in p["solutions"].items()
+    }
     fine = np.linspace(t.min(), t.max(), 20000)
     rows, models = {}, {}
     for name, (f, e) in curves.items():
@@ -2292,17 +2343,20 @@ def pulsator_check(ctl, curves):
         model = _fourier(t, rel, period)
         m = model(fine)
         peaks = fine[find_peaks(m)[0]]
-        late = [
-            60 * (peaks[np.argmin(np.abs(peaks - tp))] - tp)
-            for tp in predicted
-            if np.abs(peaks - tp).min() < period / 2
-        ]
+        offsets = {}
+        for label, times in predicted.items():
+            late = [
+                60 * (peaks[np.argmin(np.abs(peaks - tp))] - tp)
+                for tp in times
+                if len(peaks) and np.abs(peaks - tp).min() < period / 2
+            ]
+            offsets[f"offset from {label} (min)"] = np.mean(late) if late else np.nan
         rows[name] = {
             "period (h)": period,
             "vs OGLE (%)": 100 * (period / p["period_h"] - 1),
             "peak to peak (%)": 100 * np.ptp(model(np.linspace(0, period, 500))),
             "maxima": " ".join(_hhmm(x) for x in peaks),
-            "later than predicted (min)": np.mean(late),
+            **offsets,
             "residual scatter (%)": 100 * robust_scatter(rel - model(t)),
             "predicted (%)": 100 * np.nanmedian(e / f),
         }
@@ -2310,9 +2364,13 @@ def pulsator_check(ctl, curves):
     table = pd.DataFrame(rows).T
     print(
         f"δ Scuti star {p['name']}: OGLE period {p['period_h']:.4f} h, I-band amplitude "
-        f"{p['amp_I']} mag ({100 * (10 ** (0.4 * p['amp_I']) - 1):.0f} % in flux). Predicted "
-        f"maxima {', '.join(p['events'])} UTC ± {p['event_err_min']} min."
+        f"{p['amp_I']} mag in the catalog."
     )
+    for label, sol in p["solutions"].items():
+        print(
+            f"OGLE solution {label} ({sol['period_h']:.6f} h) predicts maxima "
+            f"{', '.join(sol['events'])} UTC ± {w} min."
+        )
     with pd.option_context("display.width", 200, "display.max_colwidth", 40):
         print(table.to_string(float_format=lambda v: f"{v:.2f}"))
     return table, models
@@ -2373,24 +2431,47 @@ def binary_check(ctl, curves, harmonics=2):
     return table, models
 
 
-def control_light_curve_plot(ctl, phot, pulsator_models, binary_models):
-    """One row per target, every method offset vertically, predicted event times shaded."""
+def control_light_curve_plot(ctl, phot, pulsator_models, binary_models, constant, pulsator, binary):
+    """Offset light curves with measured scatter and independent OGLE predictions."""
     t = ctl["utc"]
+    fine = np.linspace(t.min(), t.max(), 2000)
     steps = {"constant": 14, "pulsator": 20, "binary": 15}
-    fig, axes = plt.subplots(3, 1, figsize=(11, 14), layout="constrained")
+    scatter = {
+        "constant": constant["scatter (%)"],
+        "pulsator": pulsator["residual scatter (%)"],
+        "binary": binary["residual scatter (%)"],
+    }
+    fits = {"pulsator": pulsator_models, "binary": binary_models}
+    fig, axes = plt.subplots(
+        3, 1, figsize=(13, 15), layout="constrained", height_ratios=(1, 1.45, 1)
+    )
     for ax, (key, curves) in zip(axes, phot.items(), strict=True):
         c = CONTROLS[key]
         step = steps[key]
         for k, (name, (f, _)) in enumerate(curves.items()):
             rel = 100 * (f / np.nanmedian(f) - 1) - k * step
             ax.plot(t, rel, ".", ms=3, color=f"C{k}")
-            if key == "pulsator":
-                fine = np.linspace(t.min(), t.max(), 2000)
-                ax.plot(fine, 100 * (pulsator_models[name](fine) - 1) - k * step, "k-", lw=0.8)
-            if key == "binary":
-                fine = np.linspace(t.min(), t.max(), 2000)
-                ax.plot(fine, 100 * (binary_models[name](fine) - 1) - k * step, "k-", lw=0.8)
-            ax.text(t.max() + 0.08, -k * step, name, va="center", fontsize=9, color=f"C{k}")
+            if key in fits:
+                label = (
+                    "3-harmonic fit to each Roman light curve"
+                    if key == "pulsator" and not k
+                    else None
+                )
+                ax.plot(
+                    fine, 100 * (fits[key][name](fine) - 1) - k * step, "k-", lw=0.8, label=label
+                )
+            value = scatter[key][name]
+            detail = (
+                f"scatter {value:.2f} %" if key == "constant" else f"{value:.2f} % around the fit"
+            )
+            ax.text(
+                t.max() + 0.08,
+                -k * step,
+                f"{name}\n{detail}",
+                va="center",
+                fontsize=9,
+                color=f"C{k}",
+            )
         for e in c.get("events", ()):
             h, w = _hours(e), c["event_err_min"] / 60
             ax.axvspan(h - w, h + w, color="0.85", zorder=0)
@@ -2402,11 +2483,49 @@ def control_light_curve_plot(ctl, phot, pulsator_models, binary_models):
             title += "\ndotted: exposures 19, 179 and 186 (outliers in Roman's catalogs)"
         if "events" in c:
             title += f"\ngrey: {c['event']} ± {c['event_err_min']} min; black: fit"
+        top = 0.75 * step
+        if key == "pulsator":
+            w = c["event_err_min"]
+            for label, ls, style, shade, hatch in (
+                ("B", "-", "solid", "0.83", None),
+                ("A", ":", "dotted", "0.95", "///"),
+            ):
+                sol = c["solutions"][label]
+                # The change in heliocentric correction within the series shifts this phase
+                # by less than a second. The epoch already includes the correction.
+                phase = 2 * np.pi * (fine - sol["first_max_utc"]) / sol["period_h"]
+                mag = sum(
+                    a * np.cos(j * phase) + b * np.sin(j * phase)
+                    for j, (a, b) in enumerate(sol["coefficients"], start=1)
+                )
+                flux = 10 ** (-0.4 * mag)
+                ax.plot(fine, step + 100 * (flux / np.median(flux) - 1), color="0.25", ls=ls)
+                for i, event in enumerate(sol["events"]):
+                    h = _hours(event)
+                    ax.axvspan(
+                        h - w / 60,
+                        h + w / 60,
+                        facecolor=shade,
+                        edgecolor="0.70" if hatch else shade,
+                        hatch=hatch,
+                        linewidth=0,
+                        zorder=0,
+                        label=f"OGLE {label} ({style}), maxima ± {w} min" if i == 0 else None,
+                    )
+            ax.text(
+                t.max() + 0.08,
+                step,
+                "OGLE I-band model\n(not fitted to Roman)",
+                va="center",
+                fontsize=9,
+            )
+            ax.legend(loc="upper left", fontsize=9, ncols=2)
+            top = 2.3 * step
         ax.set(
             title=title,
             ylabel=f"brightness − median (%), offset by {step} %",
-            xlim=(t.min() - 0.1, t.max() + 1.7),
-            ylim=(-(len(curves) - 1) * step - 0.75 * step, 0.75 * step),
+            xlim=(t.min() - 0.1, t.max() + 1.95),
+            ylim=(-(len(curves) - 1) * step - 0.75 * step, top),
         )
         ticks = np.arange(np.ceil(t.min()), t.max() + 0.01)
         ax.set_xticks(ticks, [f"{x:02.0f}:00" for x in ticks])
