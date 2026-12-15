@@ -39,3 +39,27 @@ Run `python prepare_more_controls.py` once before the control-loading cell in se
 
 Inputs and figures are saved in `cache/` and `figures/` and stay out of git. Figure and cache
 filenames already in use retain their original names across the notebook's section numbering.
+
+## Finding fainter stars
+
+[Open Finding the Faint Stars That Roman's Catalogs Miss](find_faint_stars.ipynb).
+The notebook stacks the 216 LMC exposures, searches for stars below the single-exposure
+catalog limit, then measures their light curves. It uses two more filters to choose seven LMC
+stars as stand-ins for the predicted bulge white dwarfs.
+
+Run the cells in order from this folder. The first run takes about six minutes on a laptop
+with `cache/catalog_rows.parquet`, `cache/stamps.npz` and `cache/roman_wfi_epsf_0420.asdf`
+already present from the first notebook. Building those inputs adds about 20 minutes.
+Later runs take a few seconds. Set `faint_stars.WORKERS` lower if the default of up to four
+processes uses too much memory. The two compute-heavy steps can use about 10 GB.
+
+The notebook stores these results in `cache/`.
+
+- `lmc_catalog_depth.npz` contains the three catalog histograms.
+- `lmc_stack.npz`, `lmc_stars.npz` and `lmc_fakes.npz` contain the F146 stack, detections and fake-star tests.
+- `lmc_light_curves.npz` contains the F146 measurements.
+- `lmc_F087.npz` and `lmc_F062.npz` contain the color stacks. Interrupted downloads resume from completed cutouts, which are removed after stacking.
+- `lmc_F087_flux.npz` and `lmc_F062_flux.npz` contain the measurements in those stacks.
+- `white_dwarf_like_light_curves.csv` holds the seven normalized light curves with BJD_TDB times and flags.
+
+The notebook saves its six figures under `figures/`.
