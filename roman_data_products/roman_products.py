@@ -2483,25 +2483,68 @@ def _hours(hhmm):
     return int(h) + int(m) / 60
 
 
-def constant_star_check(ctl, curves):
-    """Scatter of the constant star per method, against its error-array prediction; > 5σ
-    outliers; and how far exposures 19, 179 and 186 sit from the median, in units of scatter."""
-    numbers = [int(stem.split("_")[0][-3:]) for stem in ctl["stems"]]
+_CONSTANT_CHECK_EXPOSURES = (19, 179, 186)
+
+
+def _constant_exposure_indices(ctl):
+    """Find the selected exposure numbers among the exposure-aligned arrays."""
+    return {
+        number: i
+        for i, stem in enumerate(ctl["stems"])
+        if (number := int(stem.split("_")[0][-3:])) in _CONSTANT_CHECK_EXPOSURES
+    }
+
+
+def constant_star_check(ctl, curves, *, key="constant"):
+    """Print full-series scatter, error predictions and signed offsets for a constant star."""
+    indices = _constant_exposure_indices(ctl)
     rows = {}
     for name, (f, e) in curves.items():
         rel = f / np.nanmedian(f)
         s = robust_scatter(rel)
         z = (rel - 1) / s
+        predicted = np.nanmedian(e / f)
         rows[name] = {
             "scatter (%)": 100 * s,
-            "predicted (%)": 100 * np.nanmedian(e / f),
-            "ratio": s / np.nanmedian(e / f),
+            "predicted (%)": 100 * predicted,
+            "ratio": s / predicted,
             "> 5σ": int(np.nansum(np.abs(z) > 5)),
-            **{f"exp. {n} (σ)": z[numbers.index(n)] for n in (19, 179, 186)},
+            **{
+                f"exp. {n} (σ)": z[indices[n]] if n in indices else np.nan
+                for n in _CONSTANT_CHECK_EXPOSURES
+            },
         }
     table = pd.DataFrame(rows).T
-    print(f"Constant star, {CONTROLS['constant']['name']} (F146 18.6), per 66 s exposure:")
+    target = (CONTROLS | MORE_CONTROLS)[key]
+    print(f"Constant star, {target['name']} (F146 {target['f146']:.1f}), per 66 s exposure:")
     print(table.round(2).to_string())
+    return table
+
+
+def constant_exposure_sensitivity(ctl, phot):
+    """Compare 3-px aperture scatter and deep-point counts with and without the selected times."""
+    keep = np.ones(len(ctl["stems"]), dtype=bool)
+    keep[list(_constant_exposure_indices(ctl).values())] = False
+    targets = CONTROLS | MORE_CONTROLS
+    rows = {}
+    for key in ("constant", "constant_2", "constant_3"):
+        flux, _ = phot[key]["our 3-px aperture"]
+        kept = flux[keep]
+        median = np.nanmedian(flux)
+        rel = flux / median - 1
+        rel_kept = kept / np.nanmedian(kept) - 1
+        below = flux < 0.95 * median
+        rows[targets[key]["name"]] = {
+            "Robust full (%)": 100 * robust_scatter(rel),
+            "Robust kept (%)": 100 * robust_scatter(rel_kept),
+            "RMS full (%)": 100 * np.sqrt(np.nanmean(rel**2)),
+            "RMS kept (%)": 100 * np.sqrt(np.nanmean(rel_kept**2)),
+            "Dips >5% full": int(below.sum()),
+            "Dips >5% kept": int(below[keep].sum()),
+        }
+    table = pd.DataFrame.from_dict(rows, orient="index")
+    print("Sensitivity check for our 3-px aperture")
+    print(table.to_string(float_format=lambda value: f"{value:.2f}"))
     return table
 
 
@@ -2748,7 +2791,7 @@ def _fit_ogle(solution, t, rel):
     return best
 
 
-def more_control_check(ctl, group, phot):
+def more_control_check(ctl, group, phot, *, verbose=True):
     """Report scatter for two additional controls and usable OGLE fits for one class."""
     t = ctl["utc"]
     targets = CONTROLS | MORE_CONTROLS
@@ -2796,12 +2839,15 @@ def more_control_check(ctl, group, phot):
                 }
             )
     scatter, comparisons = pd.DataFrame(scatter), pd.DataFrame(comparisons)
-    labels = {key: target["name"] for key, target in targets.items()}
-    print("\nAdditional targets: robust scatter per 66 s exposure and error-array prediction")
-    print(scatter.replace({"target": labels}).round(2).to_string(index=False))
-    if not comparisons.empty:
-        print("\nOGLE I-band templates fitted to Roman F146 (positive shift means Roman is later)")
-        print(comparisons.replace({"target": labels}).round(2).to_string(index=False, na_rep="—"))
+    if verbose:
+        labels = {key: target["name"] for key, target in targets.items()}
+        print("\nAdditional targets: robust scatter per 66 s exposure and error-array prediction")
+        print(scatter.replace({"target": labels}).round(2).to_string(index=False))
+        if not comparisons.empty:
+            print("\nOGLE I-band templates fitted to Roman F146 (positive shift means Roman is later)")
+            print(
+                comparisons.replace({"target": labels}).round(2).to_string(index=False, na_rep="—")
+            )
     return scatter, comparisons, models, ogle_fits
 
 
@@ -3017,6 +3063,10 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
     targets = CONTROLS | MORE_CONTROLS
     keys = (group, f"{group}_2", f"{group}_3")
     variable = group != "constant"
+    exposure_indices = _constant_exposure_indices(ctl) if not variable else {}
+    exposure_label_positions = dict(
+        zip(_CONSTANT_CHECK_EXPOSURES, (("center", 0), ("right", -2), ("left", 2)), strict=True)
+    )
     widths = (1.8, 4.4, 3.5, 3.5) if variable else (1.8, 8.2)
     titles = (
         ("Relative flux (%)", "Roman-fit residual (%)", "Adjusted OGLE residual (%)")
@@ -3071,7 +3121,7 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
             axes = [fig.add_subplot(grid[row, j]) for j in range(1, len(widths))]
             if i == 0:
                 for ax, title in zip(axes, titles, strict=True):
-                    ax.set_title(title, loc="left", fontsize=10)
+                    ax.set_title(title, loc="left" if variable else "center", fontsize=10)
             _control_extraction_row(
                 axes,
                 key,
@@ -3082,11 +3132,22 @@ def control_class_report(ctl, group, phot, original_scatter, more, roman_models,
                 roman_models.get(key, {}).get(name),
                 ogle_fits[key].get(name),
             )
-            if key == "constant":
-                exposures = [int(stem.split("_")[0][-3:]) for stem in ctl["stems"]]
-                for ax in axes:
-                    for n in (19, 179, 186):
-                        ax.axvline(t[exposures.index(n)], color="0.65", lw=0.8, ls=":", zorder=0)
+            if not variable:
+                ax = axes[0]
+                for n, index in exposure_indices.items():
+                    ax.axvline(t[index], color="0.5", lw=0.8, ls=":", zorder=0)
+                    if i == 0:
+                        align, offset = exposure_label_positions[n]
+                        ax.annotate(
+                            str(n),
+                            (t[index], 1),
+                            xycoords=ax.get_xaxis_transform(),
+                            xytext=(offset, 3),
+                            textcoords="offset points",
+                            ha=align,
+                            fontsize=8,
+                            color="0.25",
+                        )
             time_axes.extend(axes)
             row += 1
         for ax in time_axes:
