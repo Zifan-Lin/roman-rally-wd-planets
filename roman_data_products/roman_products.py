@@ -213,7 +213,7 @@ def psf_photometry(epsf, fit_size, grouper=None):
     )
 
 
-# ---------------------------------------------------------------- 1. the archive
+# ---------------------------------------------------------------- 1.1 observations and archive
 LEVEL_NOTES = {
     "cal.asdf": "calibrated detector image: count rate, uncertainty and quality flags for every "
     "pixel",
@@ -269,7 +269,7 @@ def archive_tour(fs, n=EXAMPLE):
     return table
 
 
-# ---------------------------------------------------------------- 2. one exposure
+# ---------------------------------------------------------------- 1.2–1.3 one exposure
 def read_pattern(fs, n=EXAMPLE):
     """Draw how the 66 s exposure was read out, from the file's own metadata."""
     with open_asdf(fs, SERIES.format(level="L2", n=n) + "_cal.asdf") as cal:
@@ -552,7 +552,7 @@ def bad_pixel_census(ex, radius=10):
     return table
 
 
-# ---------------------------------------------------------------- 3. catalogs and coadds
+# ---------------------------------------------------------------- 1.4–1.6 catalogs and coadds
 def detector_catalog(fs, ex):
     """Open the catalog Roman made from this one exposure and overlay it on the image."""
     path = SERIES.format(level="L4", n=ex["n"]) + "_cat.parquet"
@@ -718,7 +718,7 @@ def color_image(fs, bands=(("f184", "006035"), ("f106", "003035"), ("f062", "002
     save(fig, "3_three_color")
 
 
-# ---------------------------------------------------------------- 4. light curves from the catalogs
+# ---------------------------------------------------------------- 2.2 light curves from the catalogs
 def _one_catalog(fs, n):
     path = SERIES.format(level="L4", n=n) + "_cat.parquet"
     with fs.open(path, "rb", block_size=4 * 1024**2) as handle:
@@ -815,7 +815,32 @@ def catalog_light_curves(rows):
     return lc
 
 
-# ---------------------------------------------------------------- 5. light curves from the images
+def catalog_white_dwarf_preview(lc):
+    """Plot the two catalog light curves for star 0 on the same time and brightness scales."""
+    curves = (
+        ("psf_flux", CATALOG_PSF_LABEL),
+        ("aper04_flux", "Roman catalog 0.4″ aperture flux"),
+    )
+    hours = lc["hours"]
+    fig, axes = plt.subplots(
+        2, 1, figsize=(10, 5.5), sharex=True, sharey=True, layout="constrained"
+    )
+    for ax, (key, label) in zip(axes, curves, strict=True):
+        flux = lc[key][:, 0]
+        finite = np.isfinite(hours) & np.isfinite(flux)
+        values = flux[finite]
+        if values.size:
+            relative = 100 * (values / np.median(values) - 1)
+            ax.plot(hours[finite], relative, ".", c="C0", ms=4)
+        ax.axhline(0, c="0.6", lw=0.8)
+        ax.set_title(label, loc="left")
+    axes[-1].set_xlabel("Hours since the first exposure on 17 November 2026")
+    fig.supylabel("Change from each median (%)")
+    fig.suptitle("White dwarf light curves from the single-exposure catalogs")
+    save(fig, "2_catalog_white_dwarf_preview")
+
+
+# ---------------------------------------------------------------- 2.3–2.5 light curves from images
 def _stamp(fs, n, x_det, y_det, part):
     """Cut one exposure's box and save it to its own small file. np.array copies the box, so
     the full 4088 × 4088 arrays (about 200 MB per exposure) are freed once the file closes."""
@@ -990,7 +1015,7 @@ def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5, grouper=None):
     return out[..., 0], out[..., 1]
 
 
-# ------------------------------------------------- 5.3 Roman's own PSF model
+# ------------------------------------------------- 2.5 Roman's own PSF model
 CRDS = "https://roman-crds.stsci.edu/unchecked_get/references/roman/"
 
 
@@ -1163,8 +1188,8 @@ def compare_psfs(epsf, roman):
 
 
 def psf_model_test(lc, stamps, pos, ours, epsf, roman, bins=(18, 19, 20, 21, 22, 22.5)):
-    """The same PSF photometry as section 5.2 with Roman's model: the comparison stars with a
-    5 × 5 fit box, and the white dwarf with the 9 × 9 box of section 8."""
+    """Repeat the PSF photometry of section 2.5 with Roman's model. Use a 5 × 5 fit box for
+    comparison stars and the 9 × 9 fit box of section 2.8 for the white dwarf."""
     flux, err = psf_light_curves(stamps, pos, roman)
     table = precision_table(lc, {EMPIRICAL_PSF_LABEL: ours, ROMAN_MODEL_PSF_LABEL: (flux, err)})
     rows = {}
@@ -1191,7 +1216,7 @@ def psf_model_test(lc, stamps, pos, ours, epsf, roman, bins=(18, 19, 20, 21, 22,
     return flux, err
 
 
-# ------------------------------------------------- 6. which light curve is most precise?
+# ------------------------------------------------- 2.6 comparing photometric precision
 def precision_table(lc, methods):
     """Robust scatter of every star's normalised light curve for each method, with the noise
     the errors predict."""
@@ -1314,7 +1339,7 @@ def example_light_curves(lc, methods, mag=19.5):
     save(fig, "6_example_star")
 
 
-# ---------------------------------------------------------------- 7. why
+# ---------------------------------------------------------------- 2.7 understanding the noise
 def median_image(stamps):
     """Median of all stamps, pixel by pixel, with bad pixels left out. The stamps follow the
     white dwarf to the nearest pixel, so this is a deep image of the static field. A pixel that
@@ -1327,7 +1352,7 @@ def aperture_budget(stamps, pos, lc, epsf, mag=20.0, half=20):
     own light, sky, and everything else, on the median image. Done for the white dwarf and for
     the isolated star closest to F146 = `mag`.
 
-    The star's own light is the ePSF of section 5, placed and scaled by a PSF fit to the median
+    The star's own light is the ePSF of section 2.5, placed and scaled by a PSF fit to the median
     image. Sky is the ring's level times the aperture's area. Everything else (neighbours,
     spikes, and the star's own light beyond the model's edge) is what remains.
     """
@@ -1576,7 +1601,7 @@ def sky_noise(stamps, radius=3.0, n=150):
     return measured / predicted
 
 
-# ---------------------------------------------------------------- 8. the white dwarf
+# ---------------------------------------------------------------- 2.8–2.9 the white dwarf
 def bad_pixel_map(stamps, pos, lc, radius=4.0):
     """Map permanent flags along the white dwarf's path and count bad pixels in its aperture."""
     n = len(stamps["sci"])
@@ -1667,8 +1692,8 @@ def bad_pixel_map(stamps, pos, lc, radius=4.0):
 
 
 def deep_reference(stamps, pos):
-    """Median of all exposures, aligned on the white dwarf to the nearest pixel: a deep image of
-    the static field. Bad pixels are left out of the median."""
+    """Show the deep image used in sections 2.7 and 2.9. Align the exposures on the white dwarf
+    to the nearest pixel and leave bad pixels out of the median."""
     image = median_image(stamps)
     single = stamps["sci"][len(stamps["sci"]) // 2]
     pixel_noise = np.nanmedian(robust_scatter(stamps["sci"], axis=0))  # one exposure
@@ -2027,7 +2052,7 @@ def without_neighbours(rows, lc, stamps, pos, epsf, radius=4.0, within=25):
     return before, after
 
 
-# ---------------------------------------------------------------- 9. three control targets
+# ---------------------------------------------------------------- 3. control stars
 # Catalog values are copied from the catalogs named in `source`. `roman` lists the sources to
 # follow, at their PSF positions in Roman's exposure-109 catalog; `pixel` is the same position on
 # WFI13 in exposure 109. Predicted times are UTC on 17 November 2026 and come from fits to
