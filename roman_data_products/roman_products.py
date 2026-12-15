@@ -28,7 +28,7 @@ from astropy.time import Time
 from astropy.timeseries import LombScargle
 from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
-from matplotlib.patches import Circle
+from matplotlib.patches import Circle, Patch
 from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
 from photutils.background import LocalBackground, MMMBackground
 from photutils.psf import (
@@ -2312,7 +2312,7 @@ def _filled(values):
     return np.interp(i, i[ok], values[ok])
 
 
-def control_light_curves(crows, lc):
+def control_light_curves(crows, lc, verbose=True):
     """Each control source's catalog measurements, exposure by exposure (matched within 0.1″),
     on the same exposures as `lc`. Also the UTC time of each mid-exposure in hours."""
     stems = lc["stems"]
@@ -2330,13 +2330,14 @@ def control_light_curves(crows, lc):
             for k in cols:
                 c[k][i, ok] = rows[k].values[idx[ok]].astype(float)
         out[key] = c
-        found = 100 * np.isfinite(c["psf_flux"]).mean(axis=0)
-        print(
-            f"{t['label']:17s} {t['name']:29s} found in "
-            + " and ".join(f"{f:.0f} %" for f in found)
-            + f" of the {len(stems)} catalogs"
-            + (" (eclipsing star and companion)." if len(found) > 1 else ".")
-        )
+        if verbose:
+            found = 100 * np.isfinite(c["psf_flux"]).mean(axis=0)
+            print(
+                f"{t['label']:17s} {t['name']:29s} found in "
+                + " and ".join(f"{f:.0f} %" for f in found)
+                + f" of the {len(stems)} catalogs"
+                + (" (eclipsing star and companion)." if len(found) > 1 else ".")
+            )
     return out
 
 
@@ -2588,143 +2589,7 @@ def binary_check(ctl, curves, harmonics=2):
     return table, models
 
 
-def control_light_curve_plot(ctl, phot, pulsator_models, binary_models, constant, pulsator, binary):
-    """Offset light curves with measured scatter and independent OGLE predictions."""
-    t = ctl["utc"]
-    fine = np.linspace(t.min(), t.max(), 2000)
-    steps = {"constant": 14, "pulsator": 20, "binary": 15}
-    scatter = {
-        "constant": constant["scatter (%)"],
-        "pulsator": pulsator["residual scatter (%)"],
-        "binary": binary["residual scatter (%)"],
-    }
-    fits = {"pulsator": pulsator_models, "binary": binary_models}
-    fig, axes = plt.subplots(
-        3, 1, figsize=(13, 15), layout="constrained", height_ratios=(1, 1.45, 1)
-    )
-    for ax, (key, curves) in zip(axes, phot.items(), strict=True):
-        c = CONTROLS[key]
-        step = steps[key]
-        for k, (name, (f, _)) in enumerate(curves.items()):
-            rel = 100 * (f / np.nanmedian(f) - 1) - k * step
-            ax.plot(t, rel, ".", ms=3, color=f"C{k}")
-            if key in fits:
-                label = (
-                    "3-harmonic fit to each Roman light curve"
-                    if key == "pulsator" and not k
-                    else None
-                )
-                ax.plot(
-                    fine, 100 * (fits[key][name](fine) - 1) - k * step, "k-", lw=0.8, label=label
-                )
-            value = scatter[key][name]
-            detail = (
-                f"scatter {value:.2f} %" if key == "constant" else f"{value:.2f} % around the fit"
-            )
-            ax.text(
-                t.max() + 0.08,
-                -k * step,
-                f"{name}\n{detail}",
-                va="center",
-                fontsize=9,
-                color=f"C{k}",
-            )
-        for e in c.get("events", ()):
-            h, w = _hours(e), c["event_err_min"] / 60
-            ax.axvspan(h - w, h + w, color="0.85", zorder=0)
-        title = f"{c['label']}: {c['name']}, F146 {c['f146']:.1f}"
-        if key == "constant":
-            numbers = [int(stem.split("_")[0][-3:]) for stem in ctl["stems"]]
-            for n in (19, 179, 186):
-                ax.axvline(t[numbers.index(n)], color="0.6", ls=":", lw=1)
-            title += "\ndotted: exposures 19, 179 and 186 (outliers in Roman's catalogs)"
-        if "events" in c:
-            title += f"\ngrey: {c['event']} ± {c['event_err_min']} min; black: fit"
-        top = 0.75 * step
-        if key == "pulsator":
-            w = c["event_err_min"]
-            for label, ls, style, shade, hatch in (
-                ("B", "-", "solid", "0.83", None),
-                ("A", ":", "dotted", "0.95", "///"),
-            ):
-                sol = c["solutions"][label]
-                # The change in heliocentric correction within the series shifts this phase
-                # by less than a second. The epoch already includes the correction.
-                phase = 2 * np.pi * (fine - sol["first_max_utc"]) / sol["period_h"]
-                mag = sum(
-                    a * np.cos(j * phase) + b * np.sin(j * phase)
-                    for j, (a, b) in enumerate(sol["coefficients"], start=1)
-                )
-                flux = 10 ** (-0.4 * mag)
-                ax.plot(fine, step + 100 * (flux / np.median(flux) - 1), color="0.25", ls=ls)
-                for i, event in enumerate(sol["events"]):
-                    h = _hours(event)
-                    ax.axvspan(
-                        h - w / 60,
-                        h + w / 60,
-                        facecolor=shade,
-                        edgecolor="0.70" if hatch else shade,
-                        hatch=hatch,
-                        linewidth=0,
-                        zorder=0,
-                        label=f"OGLE {label} ({style}), maxima ± {w} min" if i == 0 else None,
-                    )
-            ax.text(
-                t.max() + 0.08,
-                step,
-                "OGLE I-band model\n(not fitted to Roman)",
-                va="center",
-                fontsize=9,
-            )
-            ax.legend(loc="upper left", fontsize=9, ncols=2)
-            top = 2.3 * step
-        ax.set(
-            title=title,
-            ylabel=f"brightness − median (%), offset by {step} %",
-            xlim=(t.min() - 0.1, t.max() + 1.95),
-            ylim=(-(len(curves) - 1) * step - 0.75 * step, top),
-        )
-        ticks = np.arange(np.ceil(t.min()), t.max() + 0.01)
-        ax.set_xticks(ticks, [f"{x:02.0f}:00" for x in ticks])
-    axes[-1].set_xlabel("UTC on 17 November 2026 (middle of each exposure)")
-    save(fig, "9_control_light_curves")
-
-
-def control_precision_plot(constant, pulsator, binary):
-    """Scatter per method for each target: for the constant star around its median, for the
-    variables around their fitted curve. Black ticks: the scatter the error arrays predict."""
-    panels = (
-        ("constant star: scatter", constant["scatter (%)"], constant["predicted (%)"]),
-        (
-            "δ Scuti star: scatter around the fit",
-            pulsator["residual scatter (%)"],
-            pulsator["predicted (%)"],
-        ),
-        (
-            "binary: scatter around the fit",
-            binary["residual scatter (%)"],
-            binary["predicted (%)"],
-        ),
-    )
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2), sharey=True, layout="constrained")
-    for ax, (title, measured, predicted) in zip(axes, panels, strict=True):
-        y = np.arange(len(measured))[::-1]
-        measured = measured.astype(float)
-        ax.barh(y, measured, color=[f"C{k}" for k in range(len(measured))], height=0.6)
-        ax.plot(predicted.astype(float), y, "k|", ms=22, mew=2.5)
-        for yy, v in zip(y, measured, strict=True):
-            ax.text(v + 0.03 * measured.max(), yy, f"{v:.2f}", va="center", fontsize=9)
-        ax.set(title=title, xlabel="scatter per 66 s exposure (%)", xlim=(0, 1.2 * measured.max()))
-    axes[0].set_yticks(np.arange(len(measured))[::-1], list(measured.index))
-    fig.legend(
-        [Line2D([], [], color="k", marker="|", ls="", ms=14, mew=2.5)],
-        ["predicted from the error array"],
-        loc="outside lower center",
-    )
-    save(fig, "9_control_precision")
-
-
-# ------------------------------------------------- 9.1 Six more control targets
+# ------------------------------------------------- Additional control photometry
 CONTROL_METHODS = (
     CATALOG_PSF_LABEL,
     "Roman catalog: 0.4″ aperture",
@@ -2858,63 +2723,66 @@ def _fit_ogle(solution, t, rel):
     return best
 
 
-def more_control_check(ctl, original, more):
-    """Print scatter for the six additions and OGLE comparisons for all six variables."""
+def more_control_check(ctl, group, phot):
+    """Report scatter for two additional controls and usable OGLE fits for one class."""
     t = ctl["utc"]
-    targets = {**CONTROLS, **MORE_CONTROLS}
+    targets = CONTROLS | MORE_CONTROLS
     scatter, comparisons = [], []
     models, ogle_fits = {}, {}
-    for key, methods in (original | more).items():
+    for key in (group, f"{group}_2", f"{group}_3"):
         target = targets[key]
-        solutions = target.get("solutions", {})
-        solution = solutions.get("B" if key == "pulsator" else "OGLE")
+        solution = target.get("solutions", {}).get("B" if key == "pulsator" else "OGLE")
         models[key], ogle_fits[key] = {}, {}
-        for method, (flux, err) in methods.items():
+        for method, (flux, err) in phot[key].items():
             rel = flux / np.nanmedian(flux)
-            comparison = {"shift (min)": np.nan, "scale": np.nan}
-            if solution:
-                fit = _fit_ogle(solution, t, rel)
-                comparison = {
-                    "shift (min)": fit[0],
-                    "scale": fit[1],
-                    "OGLE fit": "catalog match changes"
-                    if key == "binary_3" and method.startswith("Roman catalog")
-                    else "",
-                }
-                comparisons.append({"target": key, "method": method, **comparison})
-                if not comparison["OGLE fit"]:
-                    ogle_fits[key][method] = fit
-            if key in more:
-                if solution:
-                    harmonics = 3 if key.startswith("pulsator") else 5
-                    model = _fourier(t, rel, solution["period_h"], harmonics=harmonics)
-                    models[key][method] = model
-                    residual = rel - model(t)
+            if solution is not None:
+                shift, scale = np.nan, np.nan
+                note = ""
+                if key == "binary_3" and method.startswith("Roman catalog"):
+                    note = "unusable: catalog match changes"
                 else:
-                    residual = rel - 1  # median after normalization
-                scatter.append(
+                    fit = _fit_ogle(solution, t, rel)
+                    ogle_fits[key][method] = fit
+                    shift, scale = fit[:2]
+                comparisons.append(
                     {
                         "target": key,
                         "method": method,
-                        "exposures": int(np.isfinite(flux).sum()),
-                        "scatter (%)": 100 * robust_scatter(residual),
-                        "predicted (%)": 100 * np.nanmedian(err / flux),
-                        **comparison,
+                        "shift (min)": shift,
+                        "scale": scale,
+                        "OGLE comparison": note,
                     }
                 )
+            if key == group:
+                continue
+            residual = rel - 1
+            if solution is not None:
+                harmonics = 3 if group == "pulsator" else 5
+                model = _fourier(t, rel, solution["period_h"], harmonics=harmonics)
+                models[key][method] = model
+                residual = rel - model(t)
+            scatter.append(
+                {
+                    "target": key,
+                    "method": method,
+                    "exposures": int(np.isfinite(flux).sum()),
+                    "scatter (%)": 100 * robust_scatter(residual),
+                    "predicted (%)": 100 * np.nanmedian(err / flux),
+                }
+            )
     scatter, comparisons = pd.DataFrame(scatter), pd.DataFrame(comparisons)
-    print("Six more controls: robust scatter per 66 s exposure and error-array prediction")
-    print(
-        scatter.drop(columns=["shift (min)", "scale", "OGLE fit"]).round(2).to_string(index=False)
-    )
-    print("\nOGLE I-band curves fitted to Roman F146 (positive shift means Roman is later)")
-    print("The two catalog curves for binary_3 have no usable OGLE fit.")
-    print(comparisons.round(2).to_string(index=False, na_rep="—"))
+    labels = {key: target["name"] for key, target in targets.items()}
+    print("\nAdditional targets: robust scatter per 66 s exposure and error-array prediction")
+    print(scatter.replace({"target": labels}).round(2).to_string(index=False))
+    if not comparisons.empty:
+        print("\nOGLE I-band templates fitted to Roman F146 (positive shift means Roman is later)")
+        print(comparisons.replace({"target": labels}).round(2).to_string(index=False, na_rep="—"))
     return scatter, comparisons, models, ogle_fits
 
 
 def _control_events(ax, target):
-    for event in target.get("events", ()):
+    events = target.get("events", ()) or target.get("solutions", {}).get("B", {}).get("events", ())
+    for event in events:
         hour, width = _hours(event), target["event_err_min"] / 60
         ax.axvspan(hour - width, hour + width, color="0.89", zorder=0)
 
@@ -2928,43 +2796,6 @@ def _adjusted_ogle(key, target, fit, t):
     lag, scale, level, norm = fit
     solution = target["solutions"]["B" if key == "pulsator" else "OGLE"]
     return scale * _ogle_flux(solution, t - lag / 60) / norm + level
-
-
-def more_control_plot(ctl, phot, scatter, ogle_fits):
-    """Offset Roman light curves and the fitted OGLE curves for the six additions."""
-    t = ctl["utc"]
-    fine = np.linspace(t.min(), t.max(), 2000)
-    fig, axes = plt.subplots(3, 2, figsize=(15.5, 10), layout="constrained")
-    for ax, (key, methods) in zip(axes.flat, phot.items(), strict=True):
-        target = MORE_CONTROLS[key]
-        step = 40 if key == "binary_3" else 15
-        measured = scatter.loc[scatter.target == key].set_index("method")["scatter (%)"]
-        _control_events(ax, target)
-        for i, (method, (flux, _)) in enumerate(methods.items()):
-            offset = -i * step
-            rel = 100 * (flux / np.nanmedian(flux) - 1) + offset
-            color = f"C{CONTROL_METHODS.index(method)}"
-            ax.plot(t, rel, ".", ms=3.2, color=color)
-            if method in ogle_fits[key]:
-                model = _adjusted_ogle(key, target, ogle_fits[key][method], fine)
-                ax.plot(fine, 100 * (model - 1) + offset, "k-", lw=0.9)
-            ax.text(
-                t.max() + 0.13,
-                offset,
-                f"{method}\n{measured[method]:.2f} % scatter",
-                va="center",
-                color=color,
-                fontsize=9,
-            )
-        ax.set(
-            title=f"{target['name']} · {target['label']}",
-            xlim=(t.min() - 0.12, t.max() + 3.4),
-            ylabel=f"Relative flux (%), offset by {step} pp",
-        )
-        _control_time_axis(ax, t)
-    for ax in axes[-1]:
-        ax.set_xlabel("UTC on 17 November 2026")
-    save(fig, "9_more_controls")
 
 
 def close_pair_plot(ctl, phot, pair):
@@ -3043,10 +2874,14 @@ def close_pair_plot(ctl, phot, pair):
     save(fig, "9_close_pair")
 
 
-def control_method_summary(constant, pulsator, binary, more):
+def control_method_summary(constant, pulsator, binary, more_tables):
     """Compare the measured and predicted scatter across all nine targets."""
-    targets = CONTROLS | MORE_CONTROLS
-    original = {"constant": constant, "pulsator": pulsator, "binary": binary}
+    more = pd.concat(more_tables, ignore_index=True)
+    original = {"constant": constant, "binary": binary, "pulsator": pulsator}
+    all_targets = CONTROLS | MORE_CONTROLS
+    targets = {
+        key: all_targets[key] for group in original for key in (group, f"{group}_2", f"{group}_3")
+    }
     methods = CONTROL_METHODS
     fig, ax = plt.subplots(figsize=(11.5, 6.7), layout="constrained")
     for y, key in enumerate(targets):
@@ -3079,99 +2914,171 @@ def control_method_summary(constant, pulsator, binary, more):
     save(fig, "9_method_summary")
 
 
-def control_class_reports(ctl, original, more, roman_models, ogle_fits):
-    """Plot each extraction and its residuals for the three stars in each class."""
+def _independent_ogle_plot(ax, key, target, fine):
+    """Show the I-band templates at their predicted phases before fitting to Roman."""
+    for label, solution in target["solutions"].items():
+        flux = _ogle_flux(solution, fine)
+        name = f"OGLE solution {label}" if key == "pulsator" else "OGLE I-band template"
+        ax.plot(
+            fine,
+            100 * (flux / np.median(flux) - 1),
+            color="0.2",
+            ls=":" if label == "A" else "-",
+            lw=1.3,
+            label=name,
+        )
+    _control_events(ax, target)
+    if key == "binary":
+        ax.axvline(
+            target["solutions"]["OGLE"]["ref_utc"],
+            color="#98501f",
+            ls="--",
+            lw=1.1,
+            label="Template reference (≈19:03)",
+        )
+    ax.axhline(0, color="0.75", lw=0.6, zorder=0)
+
+
+def _control_extraction_row(axes, key, name, flux, t, fine, model, ogle_fit):
+    """Draw the Roman light curve and its signed residuals at each exposure time."""
+    curve, roman_resid, *ogle_axes = axes
+    targets = CONTROLS | MORE_CONTROLS
+    target = targets[key]
+    rel = flux / np.nanmedian(flux)
+    fitted = np.ones_like(t) if model is None else model(t)
+    smooth = np.ones_like(fine) if model is None else model(fine)
+    residual = rel / fitted - 1 if key == "binary" else rel - fitted
+    color = f"C{CONTROL_METHODS.index(name)}"
+    curve.plot(t, 100 * (rel - 1), ".", ms=3, color=color)
+    curve.plot(fine, 100 * (smooth - 1), "k-", lw=1.05)
+    roman_resid.plot(t, 100 * residual, ".", ms=3, color=color)
+    for ax in (curve, roman_resid):
+        _control_events(ax, target)
+        ax.axhline(0, color="0.70", lw=0.75, zorder=0)
+    if not ogle_axes:
+        return
+    ogle_resid = ogle_axes[0]
+    if ogle_fit is None:
+        ogle_resid.text(
+            0.5,
+            0.5,
+            "OGLE comparison unavailable\nCatalog match changes",
+            ha="center",
+            va="center",
+            transform=ogle_resid.transAxes,
+            fontsize=9,
+        )
+        ogle_resid.set_yticks([])
+        return
+    adjusted = _adjusted_ogle(key, target, ogle_fit, fine)
+    ogle_at_exposure = _adjusted_ogle(key, target, ogle_fit, t)
+    delta = rel - ogle_at_exposure
+    curve.plot(fine, 100 * (adjusted - 1), "--", color="#98501f", lw=1.15)
+    ogle_resid.plot(t, 100 * delta, ".", ms=3, color=color)
+    _control_events(ogle_resid, target)
+    ogle_resid.axhline(0, color="0.70", lw=0.75, zorder=0)
+    bound = 105 * np.nanmax(np.abs([residual, delta]))
+    if bound > 0:
+        for ax in (roman_resid, ogle_resid):
+            ax.set_ylim(-bound, bound)
+
+
+def control_class_report(ctl, group, phot, original_scatter, more, roman_models, ogle_fits):
+    """Save one class report, with one row per extraction and an independent OGLE reference."""
     t = ctl["utc"]
     fine = np.linspace(t.min(), t.max(), 2000)
     targets = CONTROLS | MORE_CONTROLS
-    photometry = original | more
-    for group, title in (
-        ("constant", "Constant stars"),
-        ("pulsator", "δ Scuti stars"),
-        ("binary", "Eclipsing binaries"),
-    ):
-        keys = [group, f"{group}_2", f"{group}_3"]
-        heights = []
-        for key in keys:
-            heights.append(0.48)
-            if key == group and key != "constant":
-                heights.append(1.0)
-            heights.extend([1] * len(photometry[key]))
-        fig = plt.figure(figsize=(14.5, 17), layout="constrained")
-        grid = fig.add_gridspec(len(heights), 3, height_ratios=heights, width_ratios=(1.6, 4, 4))
-        row = 0
-        for key in keys:
-            target = targets[key]
-            heading = fig.add_subplot(grid[row, :])
-            heading.axis("off")
-            heading.text(0, 0.05, target["name"], fontsize=12, weight="bold")
+    keys = (group, f"{group}_2", f"{group}_3")
+    variable = group != "constant"
+    widths = (1.8, 4.4, 3.5, 3.5) if variable else (1.8, 5.6, 5.6)
+    titles = (
+        "Relative flux (%)",
+        "Roman-fit residual (%)" if variable else "Median residual (%)",
+        "Adjusted OGLE residual (%)",
+    )
+    heights = []
+    for key in keys:
+        heights += [0.6] + ([1.05] if variable else []) + [1.0] * len(phot[key])
+    fig = plt.figure(figsize=(14.5, 0.99 * sum(heights) + 1.8), layout="constrained")
+    grid = fig.add_gridspec(len(heights), len(widths), height_ratios=heights, width_ratios=widths)
+    row = 0
+    for key in keys:
+        target = targets[key]
+        heading = fig.add_subplot(grid[row, :])
+        heading.axis("off")
+        heading.text(0, 0.1, target["name"], fontsize=12, weight="bold")
+        row += 1
+        time_axes = []
+        if variable:
+            label = fig.add_subplot(grid[row, 0])
+            label.axis("off")
+            label.text(0, 0.5, "Independent OGLE\nI-band prediction", va="center", fontsize=10)
+            reference = fig.add_subplot(grid[row, 1])
+            _independent_ogle_plot(reference, key, target, fine)
+            legend = fig.add_subplot(grid[row, 2:])
+            legend.axis("off")
+            handles, labels = reference.get_legend_handles_labels()
+            legend.legend(handles, labels, loc="center left", fontsize=9, frameon=False)
+            time_axes.append(reference)
             row += 1
-            if key in ("pulsator", "binary"):
-                prediction = fig.add_subplot(grid[row, 1])
-                for label, solution in target["solutions"].items():
-                    flux = _ogle_flux(solution, fine)
-                    prediction.plot(
-                        fine,
-                        100 * (flux / np.median(flux) - 1),
-                        color="0.2",
-                        ls=":" if label == "A" else "-",
-                        lw=1.25,
-                        label=f"OGLE solution {label}" if key == "pulsator" else "OGLE curve",
-                    )
-                _control_time_axis(prediction, t)
-                prediction.tick_params(labelbottom=False)
-                prediction.set_xlim(t.min() - 0.1, t.max() + 0.1)
-                legend_ax = fig.add_subplot(grid[row, 2])
-                legend_ax.axis("off")
-                handles, labels = prediction.get_legend_handles_labels()
-                legend_ax.legend(handles, labels, loc="center left", fontsize=9)
-                label_ax = fig.add_subplot(grid[row, 0])
-                label_ax.axis("off")
-                label_ax.text(0, 0.5, "Independent OGLE\nI-band prediction", va="center")
-                row += 1
-            for i, (method, (flux, _)) in enumerate(photometry[key].items()):
-                label_ax, curve, resid = [fig.add_subplot(grid[row, j]) for j in range(3)]
-                if i == 0:
-                    curve.set_title("Relative flux (%)", loc="left", fontsize=10)
-                    resid.set_title("Residual from Roman model (%)", loc="left", fontsize=10)
-                label_ax.axis("off")
-                label_ax.text(
-                    0,
-                    0.5,
-                    method.replace(": ", ":\n").replace("Roman's PSF model", "\nRoman's PSF model"),
-                    va="center",
-                    fontsize=10,
-                )
-                rel = flux / np.nanmedian(flux)
-                model = roman_models.get(key, {}).get(method)
-                fitted = np.ones_like(t) if model is None else model(t)
-                smooth = np.ones_like(fine) if model is None else model(fine)
-                residual = rel / fitted - 1 if key == "binary" else rel - fitted
-                color = f"C{CONTROL_METHODS.index(method)}"
-                curve.plot(t, 100 * (rel - 1), ".", ms=3, color=color)
-                curve.plot(fine, 100 * (smooth - 1), "k-", lw=0.9)
-                if method in ogle_fits[key]:
-                    adjusted = _adjusted_ogle(key, target, ogle_fits[key][method], fine)
-                    curve.plot(fine, 100 * (adjusted - 1), "--", color="#9b481a", lw=1.1)
-                resid.axhline(0, color="0.35", lw=0.8)
-                resid.plot(t, 100 * residual, ".", ms=3, color=color)
-                for ax in (curve, resid):
-                    _control_time_axis(ax, t)
-                    ax.set_xlim(t.min() - 0.1, t.max() + 0.1)
-                    if i == len(photometry[key]) - 1:
-                        ax.set_xlabel("UTC" if key == keys[-1] else "")
-                    else:
-                        ax.tick_params(labelbottom=False)
-                row += 1
-        handles = [
-            Line2D([], [], color="k", label="Roman model" if group != "constant" else "Median")
-        ]
-        if group != "constant":
-            handles.append(
-                Line2D(
-                    [], [], color="#9b481a", ls="--", label="OGLE fit adjusted in time and scale"
-                )
+        scatter = (
+            original_scatter
+            if key == group
+            else more.loc[more.target == key].set_index("method")["scatter (%)"]
+        )
+        for i, (name, (flux, _)) in enumerate(phot[key].items()):
+            label = fig.add_subplot(grid[row, 0])
+            label.axis("off")
+            method = name.replace(": ", ":\n").replace("with Roman's", "with\nRoman's")
+            label.text(
+                0,
+                0.5,
+                f"{method}\nScatter {scatter[name]:.2f} %",
+                color="0.2",
+                va="center",
+                fontsize=9,
             )
-        fig.legend(handles=handles, loc="outside lower center", ncols=2)
-        fig.suptitle(f"{title} · 17 November 2026", fontsize=16)
-        save(fig, f"9_{group}_report")
+            axes = [fig.add_subplot(grid[row, j]) for j in range(1, len(widths))]
+            if i == 0:
+                for ax, title in zip(axes, titles[: len(axes)], strict=True):
+                    ax.set_title(title, loc="left", fontsize=10)
+            _control_extraction_row(
+                axes,
+                key,
+                name,
+                flux,
+                t,
+                fine,
+                roman_models.get(key, {}).get(name),
+                ogle_fits[key].get(name),
+            )
+            if key == "constant":
+                exposures = [int(stem.split("_")[0][-3:]) for stem in ctl["stems"]]
+                for ax in axes:
+                    for n in (19, 179, 186):
+                        ax.axvline(t[exposures.index(n)], color="0.65", lw=0.8, ls=":", zorder=0)
+            time_axes.extend(axes)
+            row += 1
+        for ax in time_axes:
+            _control_time_axis(ax, t)
+            ax.set_xlim(t.min() - 0.09, t.max() + 0.09)
+            ax.tick_params(labelsize=8, labelbottom=ax in axes)
+            if ax.get_yticks().size:
+                ax.locator_params(axis="y", nbins=4)
+    handles = [
+        Line2D([], [], color="0.3", ls="", marker=".", label="Roman measurements"),
+        Line2D([], [], color="k", label="Fit to Roman F146" if variable else "Median baseline"),
+    ]
+    if variable:
+        handles += [
+            Line2D([], [], color="#98501f", ls="--", label="OGLE template shifted and scaled"),
+            Patch(facecolor="0.89", label="Predicted event window"),
+        ]
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles), fontsize=10)
+    title = {
+        "constant": "Single stars (constant controls)",
+        "binary": "Eclipsing binaries",
+        "pulsator": "δ Scuti variables",
+    }[group]
+    fig.suptitle(f"{title} · UTC on 17 November 2026", fontsize=16)
+    save(fig, f"9_{group}_report")

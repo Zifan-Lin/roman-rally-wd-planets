@@ -6,9 +6,11 @@ detector WFI13, around a bright DB white dwarf). It then compares light curves o
 nearby stars and of the white dwarf made from Roman's exposure catalogs, from our own aperture
 photometry and from our own PSF photometry (with our empirical PSF and with the PSF model of
 Roman's pipeline), and asks why none reaches the noise the error arrays
-predict. Finally it tests the methods on nine control stars of known behaviour: three constant
-stars, three δ Scuti stars and three eclipsing binaries. It is written for readers new to Roman data, and
-it is a work in progress.
+predict. Finally it tests the methods on three constant stars, three eclipsing
+binaries and three δ Scuti stars. Each class has its own report with
+per-extraction residuals. The variable-star reports show residuals against the Roman fit
+and the shifted and scaled OGLE I-band template where usable. The notebook is written for
+readers new to Roman data.
 
 ## Running it
 
@@ -17,8 +19,8 @@ meant for the [Roman Research Nexus](https://roman.science.stsci.edu). Besides n
 matplotlib and astropy it needs `asdf`, `roman_datamodels`, `s3fs`, `pyarrow` and `photutils`,
 which the Nexus provides.
 
-Run the cells in order from this folder. `roman_products.py` holds every function the notebook
-calls.
+Run the cells in order from this folder. Run `python prepare_more_controls.py` once before
+section 9. `roman_products.py` holds every function the notebook calls.
 
 | Section | First run | Later runs |
 |---|---|---|
@@ -28,8 +30,7 @@ calls.
 | 5-8: photometry, PSF, comparisons | a few minutes, plus a 67 MB download of Roman's PSF model (5.3) | a few minutes (`cache/roman_wfi_epsf_0420.asdf`) |
 | 9: read the 216 catalogs again, near the three control targets | a few minutes | seconds (`cache/control_rows.parquet`, under 1 MB) |
 | 9: cut 61 × 61 px boxes around two control stars from the 216 calibrated images | about 10-15 minutes; resumes if interrupted | seconds (`cache/control_stamps.npz`, 19 MB) |
-| 9: control-star photometry and figures | about a minute | same |
-| 9.1: six more control targets | about a minute after preparation | same |
+| 9.1–9.3: photometry and reports for constant stars, eclipsing binaries and δ Scuti variables | about two minutes after preparation | same |
 | `prepare_more_controls.py`: prepare catalogs, fixed-position stamps and PSFs for six more control stars | not yet timed on the Nexus; resumes if interrupted | reuses `cache/more_control_rows.parquet`, `cache/more_control_stamps.npz`, `cache/roman_wfi_epsf_0366.asdf` and `cache/roman_wfi_epsf_0429.asdf` |
 
 Figures are saved in `figures/`. Both `cache/` and `figures/` stay out of git. Delete a file in
