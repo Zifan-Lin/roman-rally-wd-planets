@@ -1376,11 +1376,11 @@ def psf_repeatability(images, oversampling):
 
 def plot_psf_diagnostics(field, xy, candidates, keep, images, fitted, epsf):
     """Show the star selection, a deblending example, phase coverage and mean residual."""
-    fig, axes = plt.subplot_mosaic(
-        [["field", "field", "before", "after"], ["phase", "phase", "residual", "residual"]],
-        figsize=(12, 9),
-        layout="constrained",
-    )
+    fig = plt.figure(figsize=(13, 9), layout="constrained")
+    left, right = fig.subfigures(1, 2, width_ratios=[1, 1.35])
+    left_axes = left.subplot_mosaic([["field"], ["phase"]])
+    right_axes = right.subplot_mosaic([["before", "after"], ["residual", "residual"]])
+    axes = left_axes | right_axes
     pairs = list(zip(images, fitted.all_stars, strict=True))
     good = {id(star) for star in fitted.all_good_stars}
     pairs = [(image, star) for image, star in pairs if id(star) in good]
@@ -1429,7 +1429,7 @@ def plot_psf_diagnostics(field, xy, candidates, keep, images, fitted, epsf):
         im = ax.imshow(data, cmap="magma", norm=norm)
         ax.set(title=title, xlabel="Cutout x (px)")
     axes["before"].set_ylabel("Cutout y (px)")
-    fig.colorbar(im, ax=[axes["before"], axes["after"]], label="Count rate (DN/s)", shrink=0.65)
+    right.colorbar(im, ax=[axes["before"], axes["after"]], label="Count rate (DN/s)", shrink=0.65)
 
     ax = axes["phase"]
     phase = np.asarray([star.cutout_center for _, star in pairs]) % 1
@@ -1461,7 +1461,7 @@ def plot_psf_diagnostics(field, xy, candidates, keep, images, fitted, epsf):
     ax.set(
         title="D · Mean residual after the PSF fit", xlabel="Offset x (px)", ylabel="Offset y (px)"
     )
-    fig.colorbar(im, ax=ax, label="Residual (% of fitted peak)", shrink=0.8)
+    right.colorbar(im, ax=ax, label="Residual (% of fitted peak)", shrink=0.8, panchor=False)
     save(fig, "5_psf_diagnostics")
 
 
