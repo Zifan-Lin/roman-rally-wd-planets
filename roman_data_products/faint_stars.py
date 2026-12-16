@@ -64,6 +64,7 @@ FIELDS = {
         sort_stems=True,
         prepare_inputs=True,
         color_bands=("F087", "F062"),
+        reference_stamp_origin=(2167, 2156),  # detector origin of the exposure 109 reference stamp
         # sample stars: x, y, blended. Each has the typical scatter of similar stars.
         picks=(
             (296.4, 138.2, False),
@@ -180,6 +181,16 @@ def prepare_inputs(archive, field):
     stamps = rp.cut_stamps(archive, curves)
     if CACHE / settings["psf"] in missing:
         rp.roman_psf(archive, stamps, rp.star_positions(curves, stamps), verbose=False)
+
+
+def _reference_stamp_offset(field):
+    """Translate fixed reference positions into the current middle-exposure stamp."""
+    f = FIELDS[field]
+    x_ref, y_ref = f["reference_stamp_origin"]
+    with np.load(CACHE / f["stamps"]) as stamps:
+        x0, y0 = stamps["x0"], stamps["y0"]
+    middle = len(x0) // 2
+    return x_ref - int(x0[middle]), y_ref - int(y0[middle])
 
 
 def roman_model(field):
@@ -1049,11 +1060,16 @@ def white_dwarf_like(field, stars, predicted, predicted_colors):
         ok &= stars[f"snr_{band}"] > 5
         c, low = (stars[band] - stars.mag).values, f"{band.lower()}_minus_f146_p"
         ok &= (c > p[low + "5"].values) & (c < p[low + "95"].values)
+    dx, dy = _reference_stamp_offset(field)
     picks = []
     for x, y, blended in FIELDS[field]["picks"]:
+        x, y = x + dx, y + dy
         d = np.hypot(stars.x - x, stars.y - y)
-        if d.min() > 0.7:
-            raise ValueError(f"No star within 0.7 px of the sample star at ({x}, {y}).")
+        if not d.min() <= 0.7:
+            raise ValueError(
+                f"No star within 0.7 px of the {field} sample star at ({x:.1f}, {y:.1f}) "
+                "in the middle-exposure stamp."
+            )
         picks.append(dict(star=d.idxmin(), blended=blended))
     picks = pd.DataFrame(picks).join(stars, on="star")
     picks["percent_brighter"] = np.interp(
@@ -1378,6 +1394,8 @@ def confirmed(stars, bands):
 def spike_table(field, lists):
     """Detections of F146 24–26 along the three longest spikes, and the number expected there."""
     (x0, y0), angles = FIELDS[field]["spikes"]
+    dx0, dy0 = _reference_stamp_offset(field)
+    x0, y0 = x0 + dx0, y0 + dy0
     rows = []
     for name, s in lists:
         s = s[s.mag.between(24, 26) & ~s.bright_area]
