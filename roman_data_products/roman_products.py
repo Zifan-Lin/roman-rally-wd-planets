@@ -32,7 +32,7 @@ from astropy.stats import sigma_clipped_stats
 from astropy.table import QTable
 from astropy.time import Time
 from astropy.timeseries import LombScargle
-from matplotlib.colors import ListedColormap
+from matplotlib.colors import AsinhNorm, ListedColormap
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Patch
 from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photometry
@@ -1293,7 +1293,8 @@ def prepare_psf_stars(rows, stamps, lc, pos, roman):
         xy = xy - [stamps["x0"][i], stamps["y0"][i]]
         for star in keep:
             cleaned = _clean_psf_star(
-                stamps["sci"][i], stamps["err"][i], bad[i], pos[i, star], xy, phot, model, background
+                stamps["sci"][i], stamps["err"][i], bad[i], pos[i, star], xy, phot, model,
+                background,
             )
             if cleaned is not None:
                 images.append(PSFStarImage(i, star, *cleaned))
@@ -1314,9 +1315,12 @@ def fit_epsf(images, oversampling):
     return epsf, fitted
 
 
-def build_psf(rows, stamps, lc, pos, roman, oversampling=3):
-    """Build the empirical LMC PSF. Oversampling sets the model grid steps per detector pixel."""
-    _, keep, _, images = prepare_psf_stars(rows, stamps, lc, pos, roman)
+def build_psf(rows, stamps, lc, pos, roman, oversampling=3, *, diagnostics=False):
+    """Build the empirical LMC PSF on a grid with `oversampling` steps per detector pixel.
+
+    With `diagnostics`, also plot the training cutouts and compare even and odd exposures.
+    """
+    candidates, keep, _, images = prepare_psf_stars(rows, stamps, lc, pos, roman)
     epsf, fitted = fit_epsf(images, oversampling)
     good = {id(star) for star in fitted.all_good_stars}
     used_stars = {
@@ -1327,6 +1331,10 @@ def build_psf(rows, stamps, lc, pos, roman, oversampling=3):
         f"from {len(used_stars)} of {len(keep)} eligible stars."
     )
     plot_epsf(epsf, oversampling)
+    if diagnostics:
+        mid = len(pos) // 2
+        plot_psf_diagnostics(stamps["sci"][mid], pos[mid], candidates, keep, images, fitted, epsf)
+        psf_repeatability(images, oversampling)
     return epsf
 
 
@@ -1352,6 +1360,109 @@ def plot_epsf(epsf, oversampling):
     )
     ax[1].legend(loc="upper right")
     save(fig, "5_psf")
+
+
+def psf_repeatability(images, oversampling):
+    """Compare the PSFs from even- and odd-numbered exposures."""
+    results = {}
+    for name, parity in (("Even", 1), ("Odd", 0)):  # exposure indices start at zero
+        subset = [image for image in images if image.exposure % 2 == parity]
+        model, fitted = fit_epsf(subset, oversampling)
+        results[name] = {"Star images used": len(fitted.all_good_stars), **psf_numbers(model)}
+    results = pd.DataFrame(results)
+    print(results.round(3).to_string())
+    return results
+
+
+def plot_psf_diagnostics(field, xy, candidates, keep, images, fitted, epsf):
+    """Show the star selection, a deblending example, phase coverage and mean residual."""
+    fig, axes = plt.subplot_mosaic(
+        [["field", "field", "before", "after"], ["phase", "phase", "residual", "residual"]],
+        figsize=(12, 9),
+        layout="constrained",
+    )
+    pairs = list(zip(images, fitted.all_stars, strict=True))
+    good = {id(star) for star in fitted.all_good_stars}
+    pairs = [(image, star) for image, star in pairs if id(star) in good]
+    used = np.unique([image.star for image, _ in pairs])
+    field = np.arcsinh(field)
+    ax = axes["field"]
+    ax.imshow(field, cmap="gray", **stretch(field))
+    for subset, marker, color, label in (
+        (used, "o", "#63e6e2", "Used"),
+        (np.setdiff1d(candidates, keep), "x", "#ffaf62", "Neighbor light cut"),
+        (np.setdiff1d(keep, used), "s", "#e891d9", "No usable images"),
+    ):
+        color_arg = (
+            {"color": color} if marker == "x" else {"facecolors": "none", "edgecolors": color}
+        )
+        ax.scatter(*xy[subset].T, s=50, marker=marker, label=label, **color_arg)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.19), ncols=3, fontsize=8)
+    ax.set(title="A · PSF stars in the 40″ cutout", xlabel="Stamp x (px)", ylabel="Stamp y (px)")
+
+    yy, xx = np.indices(pairs[0][1].shape)
+
+    def example_score(image):
+        cleaned = image.cutout.data
+        cx, cy = image.cutout.cutout_center
+        off_center = np.hypot(xx - cx, yy - cy) >= 3
+        removed = (image.raw - image.sky - cleaned)[off_center]
+        pixel = np.argmax(removed)
+        peak = cleaned.max()
+        # Prefer a visible, moderate neighbor whose peak is well removed.
+        return abs(removed[pixel] / peak - 0.20) + abs(cleaned[off_center][pixel] / peak)
+
+    example = min(
+        (image for image, _ in pairs if image.neighbors), key=example_score, default=pairs[0][0]
+    )
+    clean = example.cutout.data + example.sky
+    print(f"Deblending example: exposure {example.exposure + 1}, catalog comparison row "
+          f"{example.star}.")
+    norm = AsinhNorm(
+        linear_width=1, vmin=min(example.raw.min(), clean.min()), vmax=example.raw.max()
+    )
+    for key, data, title in (
+        ("before", example.raw, "B · Before subtraction"),
+        ("after", clean, "After subtracting neighbors"),
+    ):
+        ax = axes[key]
+        im = ax.imshow(data, cmap="magma", norm=norm)
+        ax.set(title=title, xlabel="Cutout x (px)")
+    axes["before"].set_ylabel("Cutout y (px)")
+    fig.colorbar(im, ax=[axes["before"], axes["after"]], label="Count rate (DN/s)", shrink=0.65)
+
+    ax = axes["phase"]
+    phase = np.asarray([star.cutout_center for _, star in pairs]) % 1
+    ax.scatter(*phase.T, s=5, alpha=0.28, linewidths=0, color="C0")
+    ax.set(
+        title=f"C · Subpixel centers ({len(phase):,} star images)",
+        xlabel="Fractional x (px)", ylabel="Fractional y (px)", xlim=(0, 1), ylim=(0, 1),
+        aspect="equal",
+    )
+
+    # Average the residuals in cells on the model grid, centered on the fitted positions.
+    over = int(epsf.oversampling[0])
+    n = epsf.data.shape[0] // 2
+    edges = (np.arange(-n, n + 2) - 0.5) / over
+    total = np.zeros(epsf.data.shape)
+    count = np.zeros_like(total)
+    for _, star in pairs:
+        cx, cy = star.cutout_center
+        coordinates = ((yy - cy).ravel(), (xx - cx).ravel())
+        residual = 100 * star.compute_residual_image(epsf) / (star.flux * epsf.data.max())
+        total += np.histogram2d(*coordinates, bins=edges, weights=residual.ravel())[0]
+        count += np.histogram2d(*coordinates, bins=edges)[0]
+    average = np.divide(total, count, out=np.full_like(total, np.nan), where=count > 0)
+    lim = np.nanmax(np.abs(average))
+    ax = axes["residual"]
+    im = ax.imshow(
+        average, cmap="RdBu_r", vmin=-lim, vmax=lim, extent=(edges[0], edges[-1]) * 2,
+    )
+    ax.set(
+        title="D · Mean residual after the PSF fit", xlabel="Offset x (px)", ylabel="Offset y (px)"
+    )
+    fig.colorbar(im, ax=ax, label="Residual (% of fitted peak)", shrink=0.8)
+    save(fig, "5_psf_diagnostics")
 
 
 _PSF_PHOTOMETRY = None
@@ -3550,6 +3661,7 @@ def control_method_summary(constant, pulsator, binary, more_tables):
     )
     ax.invert_yaxis()
     ax.set_xticks([0.25, 0.4, 0.6, 1, 2, 3, 6], ["0.25", "0.4", "0.6", "1", "2", "3", "6"])
+    ax.tick_params(axis="x", which="minor", labelbottom=False)
     ax.grid(axis="x", alpha=0.2)
     handles = [
         Line2D([], [], ls="", marker="o", color=f"C{i}", label=method)

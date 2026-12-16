@@ -19,7 +19,12 @@ on WFI13). The notebook is written for scientists new to Roman data.
 Run the cells in order from this folder on the [Roman Research Nexus](https://roman.science.stsci.edu).
 The notebook reads from the public Roman archive on AWS (`s3://stpubdata`, no login).
 Its helpers are in `roman_products.py`. The Nexus provides numpy, pandas, matplotlib, astropy,
-scipy, asdf, roman_datamodels, s3fs, pyarrow and photutils.
+scipy, asdf, roman_datamodels, s3fs, pyarrow and photutils. The empirical PSF results use
+Photutils 3.1.1. Section 2.5 uses the 216 calibrated exposures to build a PSF on a grid three
+times finer than the detector pixels. It shows how the training stars were cleaned and compares
+independent fits from even- and odd-numbered exposures. The light-curve fits use up to eight
+processes, capped by the available CPUs and memory. Lower `roman_products.WORKERS` after
+the setup cell to use fewer processes.
 
 After a `git pull`, rerun the updated setup cell in the same kernel to reload `roman_products.py`.
 If you already built `lc`, you can go straight to the white dwarf preview in section 2.2.
