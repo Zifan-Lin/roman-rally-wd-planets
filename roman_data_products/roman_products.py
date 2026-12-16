@@ -8,11 +8,17 @@ Every file is read from the public anonymous S3 bucket ``stpubdata``.
 import importlib
 import inspect
 import json
+import multiprocessing as mp
+import os
+import re
+import subprocess
+import sys
 import urllib.request
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import asdf
 import matplotlib.pyplot as plt
@@ -21,9 +27,9 @@ import pandas as pd
 import pyarrow.parquet as pq
 import s3fs
 from astropy.coordinates import EarthLocation, SkyCoord
-from astropy.nddata import NDData
+from astropy.nddata import NoOverlapError, PartialOverlapError, overlap_slices
 from astropy.stats import sigma_clipped_stats
-from astropy.table import QTable, Table
+from astropy.table import QTable
 from astropy.time import Time
 from astropy.timeseries import LombScargle
 from matplotlib.colors import ListedColormap
@@ -33,11 +39,11 @@ from photutils.aperture import CircularAnnulus, CircularAperture, aperture_photo
 from photutils.background import LocalBackground, MMMBackground
 from photutils.psf import (
     EPSFBuilder,
+    EPSFStar,
     EPSFStars,
     ImagePSF,
     PSFPhotometry,
     SourceGrouper,
-    extract_stars,
 )
 from roman_datamodels.dqflags import pixel as PIXEL_FLAGS
 from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates, maximum_filter
@@ -94,6 +100,8 @@ DO_NOT_USE = int(PIXEL_FLAGS.DO_NOT_USE)
 SATURATED = int(PIXEL_FLAGS.SATURATED)
 FIGURES = Path("figures")
 CACHE = Path("cache")
+WORKERS = 8  # Lower this to cap the automatic worker count.
+MEMORY_PER_WORKER = 4 * 1024**3
 
 CATALOG_PSF_LABEL = "Roman catalog PSF flux"
 EMPIRICAL_PSF_LABEL = "Our empirical PSF fit"
@@ -211,6 +219,143 @@ def psf_photometry(epsf, fit_size, grouper=None):
         grouper=grouper,
         **{key: LocalBackground(*BACKGROUND, bkg_estimator=MMMBackground())},
     )
+
+
+def _available_cpus():
+    affinity = getattr(os, "sched_getaffinity", None)
+    if affinity is not None:
+        try:
+            return len(affinity(0))
+        except OSError:
+            pass
+    return getattr(os, "process_cpu_count", lambda: None)() or os.cpu_count() or 1
+
+
+def _physical_memory():
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return pages * size
+    except (AttributeError, OSError, ValueError):
+        pass
+    if sys.platform == "darwin":
+        try:
+            return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=2))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _kernel_path(value):
+    """Decode octal escapes in mountinfo paths."""
+    return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value))
+
+
+def _cgroup_dirs(proc=Path("/proc/self")):
+    """Yield controller, version and ancestor paths for the process's Linux cgroups."""
+    try:
+        membership = (proc / "cgroup").read_text().splitlines()
+        mounts = (proc / "mountinfo").read_text().splitlines()
+    except OSError:
+        return
+    groups = {}
+    for line in membership:
+        _, controllers, name = line.split(":", 2)
+        groups.update({controller: Path(name) for controller in controllers.split(",")})
+    for line in mounts:
+        location, _, filesystem = line.partition(" - ")
+        kind, _, options = filesystem.split()
+        if kind not in ("cgroup", "cgroup2"):
+            continue
+        _, _, _, root, mount, *_ = location.split()
+        root, mount = _kernel_path(root), _kernel_path(mount)
+        v2 = kind == "cgroup2"
+        for controller in ("cpu", "memory"):
+            group = groups.get("" if v2 else controller)
+            if group is None or (not v2 and controller not in options.split(",")):
+                continue
+            if group.is_relative_to(root):
+                relative = group.relative_to(root)
+            elif group == Path("/"):
+                # In a private cgroup namespace the mounted subtree can appear as process root.
+                relative = Path(".")
+            else:
+                continue
+            path = mount / relative
+            if ".." in relative.parts:
+                path = mount
+            yield controller, v2, path
+            for parent in path.parents:
+                if not parent.is_relative_to(mount):
+                    break
+                yield controller, v2, parent
+
+
+def _kernel_value(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _cgroup_limits(proc=Path("/proc/self")):
+    """Return the strictest whole-worker CPU quota and hard memory limit, if present."""
+    cpus, memory = [], []
+    for controller, v2, path in _cgroup_dirs(proc):
+        try:
+            if controller == "memory":
+                limit = int(_kernel_value(path / ("memory.max" if v2 else "memory.limit_in_bytes")))
+                if 0 <= limit < 2**60:  # v1 represents unlimited with a very large integer
+                    memory.append(limit)
+            else:
+                if v2:
+                    quota, period = map(int, _kernel_value(path / "cpu.max").split())
+                else:
+                    quota = int(_kernel_value(path / "cpu.cfs_quota_us"))
+                    period = int(_kernel_value(path / "cpu.cfs_period_us"))
+                if quota > 0 and period > 0:
+                    cpus.append(quota // period)
+        except ValueError:  # missing files and unlimited v2 values
+            continue
+    return min(cpus, default=None), min(memory, default=None)
+
+
+def worker_count():
+    """Recheck CPU and RAM limits at each pool creation, with at least one worker."""
+    cpus, memory = _available_cpus(), _physical_memory()
+    if sys.platform.startswith("linux"):
+        quota, memory_limit = _cgroup_limits()
+        if quota is not None:
+            cpus = min(cpus, quota)
+        if memory is not None and memory_limit is not None:
+            memory = min(memory, memory_limit)
+    memory_slots = 1 if memory is None else memory // MEMORY_PER_WORKER
+    # Keep the faint-star notebook's documented cap when the module is in use.
+    faint = sys.modules.get("faint_stars")
+    cap = getattr(faint, "WORKERS", 8)
+    return max(1, min(8, WORKERS, cap, cpus, memory_slots))
+
+
+@contextmanager
+def process_pool(*, initializer=None, initargs=()):
+    """Spawn ordered CPU workers with one numerical thread per process."""
+    workers = worker_count()
+    print(f"Using {workers} worker process{'es' if workers != 1 else ''}.", flush=True)
+    keys = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+    before = {k: os.environ.get(k) for k in keys}
+    os.environ.update(dict.fromkeys(keys, "1"))
+    try:
+        with mp.get_context("spawn").Pool(
+            workers, initializer=initializer, initargs=initargs
+        ) as pool:
+            yield pool
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 # ---------------------------------------------------------------- 1.1 observations and archive
@@ -1061,39 +1206,133 @@ def sky_background(stamps, pos, lc):
     return table
 
 
-def build_psf(stamps, lc, pos, oversampling=2):
-    """Empirical PSF from bright, isolated catalog stars in every other exposure.
+class PSFStarImage(NamedTuple):
+    exposure: int
+    star: int
+    cutout: EPSFStar
+    raw: np.ndarray
+    neighbors: int
+    sky: float
 
-    Oversampling 2 (a model grid twice as fine as the pixels) and no smoothing gave the most
-    precise light curves in our tests; 3 or 4 leave too few star images per grid cell.
-    """
+
+def psf_candidates(rows, lc):
+    """Bright isolated stars, and the subset with little catalog neighbor light."""
     stars = lc["stars"]
-    use = np.where(~stars.is_wd & stars.mag.between(18, 20.5) & (stars.nn_distance > ISOLATED))[0]
-    bad = bad_pixels(stamps)
-    cutouts = []
-    for i in range(0, len(stamps["sci"]), 2):
-        sky = sky_level(stamps["sci"][i][~bad[i]])
-        image = np.where(bad[i], 0.0, stamps["sci"][i] - sky)
-        found = extract_stars(
-            NDData(image), Table({"x": pos[i, use, 0], "y": pos[i, use, 1]}), size=15
-        )
-        for c in found.all_stars:  # keep only star images without a bad pixel
-            x0, y0 = c.origin
-            if not bad[i][y0 : y0 + c.shape[0], x0 : x0 + c.shape[1]].any():
-                cutouts.append(c)
-    builder = EPSFBuilder(
-        oversampling=oversampling, smoothing_kernel=None, maxiters=15, progress_bar=False
+    candidates = np.flatnonzero(
+        ~stars.is_wd & stars.mag.between(18, 20.5) & (stars.nn_distance > ISOLATED)
     )
-    epsf, _ = builder.build_epsf(EPSFStars(cutouts))
+    ref = rows[rows.stem == lc["stems"][len(lc["stems"]) // 2]]
+    centers = stars.loc[candidates, ["x_psf", "y_psf"]].to_numpy(float)
+    dx = centers[:, None, 0] - ref.x_psf.to_numpy(float)
+    dy = centers[:, None, 1] - ref.y_psf.to_numpy(float)
+    distance = np.hypot(dx, dy)
+    flux = ref.psf_flux.to_numpy(float)
+    neighbors = (distance > 0) & (distance <= 10.6) & np.isfinite(flux) & (flux > 0)
+    target_flux = stars.psf_flux.iloc[candidates].to_numpy(float)
+    ratio = np.where(neighbors, flux, 0).sum(axis=1) / target_flux
+    return candidates, candidates[ratio < 0.5], ratio
+
+
+def _clean_psf_star(image, error, bad, center, catalog, phot, model, background):
+    """Fit the star and catalog neighbors; keep only the star's light in its cutout."""
+    if not np.isfinite(center).all():
+        return None
+    x, y = center
+    try:
+        cut, _ = overlap_slices(image.shape, (15, 15), (y, x), mode="strict")
+    except (NoOverlapError, PartialOverlapError):
+        return None
+    if bad[cut].any():
+        return None
+
+    # The crop includes the entire 12–20 px sky annulus when the stamp permits.
+    region, _ = overlap_slices(image.shape, (41, 41), (y, x))
+    offset = np.array([region[1].start, region[0].start])
+    xy = center - offset
+    raw = image[region]
+    mask = bad[region]
+    distance = np.linalg.norm(catalog - center, axis=1)
+    neighbors = catalog[(distance > 0) & (distance <= 12)] - offset
+    cleaned = raw.copy()
+    if len(neighbors):
+        sources = np.vstack((xy, neighbors))
+        # Fit against one provisional sky so overlapping fit boxes do not subtract it twice.
+        sky = background(raw, *xy, mask=mask)
+        params = QTable(
+            {"x": sources[:, 0], "y": sources[:, 1], "local_bkg": np.zeros(len(sources))}
+        )
+        result = phot(raw - sky, error=error[region], mask=mask, init_params=params)
+        yy, xx = np.indices(raw.shape)
+        for fit in result[result["id"] != 1]:
+            x_fit, y_fit, flux = (fit[key] for key in ("x_fit", "y_fit", "flux_fit"))
+            if np.isfinite([x_fit, y_fit, flux]).all():
+                model.x_0, model.y_0, model.flux = x_fit, y_fit, flux
+                cleaned -= model(xx, yy)
+    sky = background(cleaned, *xy, mask=mask)
+    local, _ = overlap_slices(raw.shape, (15, 15), (xy[1], xy[0]), mode="strict")
+    cut_center = xy - np.array([local[1].start, local[0].start])
+    cutout = EPSFStar(cleaned[local] - sky, cutout_center=cut_center)
+    return cutout, image[cut], len(neighbors), sky
+
+
+def prepare_psf_stars(rows, stamps, lc, pos, roman):
+    """Prepare each star image once so grid and exposure-split fits share the same inputs."""
+    candidates, keep, ratio = psf_candidates(rows, lc)
+    print(f"PSF stars: {len(keep)} of {len(candidates)} candidates pass the neighbor light cut.")
+    if len(keep) < 12:
+        raise ValueError(f"Only {len(keep)} PSF stars pass the neighbor light cut. Need 12.")
+    bad = bad_pixels(stamps)
+    catalogs = rows.dropna(subset=["x_psf", "y_psf"]).groupby("stem", sort=False)
+    model = roman.copy()
+    # A 25 px separation puts every source within 12 px of the target in a single joint fit.
+    phot = psf_photometry(roman, 5, SourceGrouper(25))
+    background = LocalBackground(*BACKGROUND, bkg_estimator=MMMBackground())
+    images = []
+    for i, stem in enumerate(lc["stems"]):
+        xy = catalogs.get_group(stem)[["x_psf", "y_psf"]].to_numpy(float)
+        xy = xy - [stamps["x0"][i], stamps["y0"][i]]
+        for star in keep:
+            cleaned = _clean_psf_star(
+                stamps["sci"][i], stamps["err"][i], bad[i], pos[i, star], xy, phot, model, background
+            )
+            if cleaned is not None:
+                images.append(PSFStarImage(i, star, *cleaned))
+    return candidates, keep, ratio, images
+
+
+def fit_epsf(images, oversampling):
+    """Return the ePSF and fitted star cutouts on the requested detector subpixel grid."""
+    # Photutils 3.1 applies an additional smoothing step to the final wings by default.
+    kwargs = {}
+    if "wing_smoothing" in inspect.signature(EPSFBuilder).parameters:
+        kwargs["wing_smoothing"] = False
+    builder = EPSFBuilder(
+        oversampling=oversampling, smoothing_kernel=None, maxiters=15, progress_bar=False, **kwargs
+    )
+    # Photutils 3.1 and 2.3 both support unpacking the model and fitted stars.
+    epsf, fitted = builder.build_epsf(EPSFStars([image.cutout for image in images]))
+    return epsf, fitted
+
+
+def build_psf(rows, stamps, lc, pos, roman, oversampling=3):
+    """Build the empirical LMC PSF. Oversampling sets the model grid steps per detector pixel."""
+    _, keep, _, images = prepare_psf_stars(rows, stamps, lc, pos, roman)
+    epsf, fitted = fit_epsf(images, oversampling)
+    good = {id(star) for star in fitted.all_good_stars}
+    used_stars = {
+        image.star for image, star in zip(images, fitted.all_stars, strict=True) if id(star) in good
+    }
+    print(
+        f"Empirical PSF: {len(good)} of {len(images)} clean images used, "
+        f"from {len(used_stars)} of {len(keep)} eligible stars."
+    )
+    plot_epsf(epsf, oversampling)
+    return epsf
+
+
+def plot_epsf(epsf, oversampling):
     profile = epsf.data[epsf.data.shape[0] // 2]
     c = len(profile) // 2
-    fine = np.linspace(-c, c, 40 * c + 1)
-    level = np.interp(fine, np.arange(-c, c + 1), profile / profile.max())
-    fwhm = np.ptp(fine[level >= 0.5]) / oversampling
-    print(
-        f"Empirical PSF built from {len(cutouts)} images of {len(use)} stars. "
-        f"Full width at half maximum: {fwhm:.2f} pixels = {fwhm * PIXEL:.2f}″."
-    )
     half = epsf.data.shape[0] / oversampling / 2
     fig, ax = plt.subplots(1, 2, figsize=(10, 4.4), layout="constrained")
     ax[0].imshow(
@@ -1113,24 +1352,40 @@ def build_psf(stamps, lc, pos, oversampling=2):
     )
     ax[1].legend(loc="upper right")
     save(fig, "5_psf")
-    return epsf
 
 
-def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5, grouper=None):
-    """Fit the PSF to every star in every exposure: flux and position free, bad pixels skipped."""
+_PSF_PHOTOMETRY = None
+
+
+def _init_psf_photometry(epsf, fit_size, grouper):
+    global _PSF_PHOTOMETRY
+    _PSF_PHOTOMETRY = psf_photometry(epsf, fit_size, grouper)
+
+
+def _fit_psf_exposure(phot, exposure):
+    image, error, mask, xy = exposure
+    result = phot(image, mask=mask, error=error, init_params=QTable({"x": xy[:, 0], "y": xy[:, 1]}))
+    return np.column_stack((result["flux_fit"], result["flux_err"]))
+
+
+def _fit_psf_worker(exposure):
+    return _fit_psf_exposure(_PSF_PHOTOMETRY, exposure)
+
+
+def psf_light_curves(stamps, pos, epsf, bad=None, fit_size=5, grouper=None, *, parallel=True):
+    """Fit flux and position in each exposure, with error weights and bad pixels skipped."""
     bad = bad_pixels(stamps) if bad is None else bad
-    phot = psf_photometry(epsf, fit_size, grouper)
-    n, s = pos.shape[:2]
-    out = np.full((n, s, 2), np.nan)
-    for i in range(n):
-        t = phot(
-            stamps["sci"][i],
-            mask=bad[i],
-            error=stamps["err"][i],
-            init_params=QTable({"x": pos[i, :, 0], "y": pos[i, :, 1]}),
-        )
-        out[i] = np.c_[t["flux_fit"], t["flux_err"]]
-    return out[..., 0], out[..., 1]
+    exposures = zip(stamps["sci"], stamps["err"], bad, pos, strict=True)
+    if parallel and len(pos) > 1 and worker_count() > 1:
+        with process_pool(
+            initializer=_init_psf_photometry, initargs=(epsf, fit_size, grouper)
+        ) as pool:
+            out = list(pool.imap(_fit_psf_worker, exposures))
+    else:
+        phot = psf_photometry(epsf, fit_size, grouper)
+        out = [_fit_psf_exposure(phot, exposure) for exposure in exposures]
+    result = np.asarray(out).reshape(*pos.shape[:2], 2)
+    return result[..., 0], result[..., 1]
 
 
 # ------------------------------------------------- 2.5 Roman's own PSF model

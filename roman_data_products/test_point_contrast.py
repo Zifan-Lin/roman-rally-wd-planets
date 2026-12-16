@@ -65,30 +65,30 @@ class WorkerCountTest(unittest.TestCase):
         for cpus, memory, quota, limit, manual, expected in cases:
             with (
                 self.subTest(cpus=cpus, memory=memory, quota=quota, limit=limit, manual=manual),
-                patch.object(fs.sys, "platform", "linux"),
-                patch.object(fs, "_available_cpus", return_value=cpus),
-                patch.object(fs, "_physical_memory", return_value=memory),
-                patch.object(fs, "_cgroup_limits", return_value=(quota, limit)),
+                patch.object(fs.rp.sys, "platform", "linux"),
+                patch.object(fs.rp, "_available_cpus", return_value=cpus),
+                patch.object(fs.rp, "_physical_memory", return_value=memory),
+                patch.object(fs.rp, "_cgroup_limits", return_value=(quota, limit)),
                 patch.object(fs, "WORKERS", manual),
             ):
-                self.assertEqual(fs.worker_count(), expected)
+                self.assertEqual(fs.rp.worker_count(), expected)
 
     def test_cpu_affinity_and_fallback(self):
-        with patch.object(fs.os, "sched_getaffinity", return_value={1, 4}, create=True):
-            self.assertEqual(fs._available_cpus(), 2)
+        with patch.object(fs.rp.os, "sched_getaffinity", return_value={1, 4}, create=True):
+            self.assertEqual(fs.rp._available_cpus(), 2)
         with (
-            patch.object(fs.os, "sched_getaffinity", side_effect=OSError, create=True),
-            patch.object(fs.os, "process_cpu_count", return_value=3, create=True),
+            patch.object(fs.rp.os, "sched_getaffinity", side_effect=OSError, create=True),
+            patch.object(fs.rp.os, "process_cpu_count", return_value=3, create=True),
         ):
-            self.assertEqual(fs._available_cpus(), 3)
+            self.assertEqual(fs.rp._available_cpus(), 3)
 
     def test_mac_memory_fallback(self):
         with (
-            patch.object(fs.sys, "platform", "darwin"),
-            patch.object(fs.os, "sysconf", side_effect=ValueError),
-            patch.object(fs.subprocess, "check_output", return_value=b"17179869184"),
+            patch.object(fs.rp.sys, "platform", "darwin"),
+            patch.object(fs.rp.os, "sysconf", side_effect=ValueError),
+            patch.object(fs.rp.subprocess, "check_output", return_value=b"17179869184"),
         ):
-            self.assertEqual(fs._physical_memory(), 16 * 1024**3)
+            self.assertEqual(fs.rp._physical_memory(), 16 * 1024**3)
 
     def test_cgroup_v2_affinity_quota_and_memory_hierarchy(self):
         with TemporaryDirectory() as tmp:
@@ -104,7 +104,7 @@ class WorkerCountTest(unittest.TestCase):
             (leaf.parent / "cpu.max").write_text("275000 100000")
             (mount / "cpu.max").write_text("800000 100000")
             (mount / "memory.max").write_text(str(10 * 1024**3))
-            self.assertEqual(fs._cgroup_limits(proc), (2, 10 * 1024**3))
+            self.assertEqual(fs.rp._cgroup_limits(proc), (2, 10 * 1024**3))
 
     def test_cgroup_v1_bind_mounts_cpu_and_memory(self):
         with TemporaryDirectory() as tmp:
@@ -123,7 +123,7 @@ class WorkerCountTest(unittest.TestCase):
             (cpu / "cpu.cfs_period_us").write_text("100000")
             (memory / "job" / "memory.limit_in_bytes").write_text(str(2**63 - 4096))
             (memory / "memory.limit_in_bytes").write_text(str(8 * 1024**3))
-            self.assertEqual(fs._cgroup_limits(proc), (3, 8 * 1024**3))
+            self.assertEqual(fs.rp._cgroup_limits(proc), (3, 8 * 1024**3))
 
     def test_catalog_order_cache_reuse_and_stamp_worker_cap(self):
         with TemporaryDirectory() as tmp:
