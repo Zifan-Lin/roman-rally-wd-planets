@@ -1,5 +1,7 @@
 """Inject transiting planets into season-long light curves and search for them."""
 
+from hashlib import sha256
+
 import faint_stars as fs
 import matplotlib.pyplot as plt
 import numpy as np
@@ -7,6 +9,8 @@ import pandas as pd
 import roman_products as rp
 from astropy.constants import G, M_sun, R_earth
 from astropy.timeseries import BoxLeastSquares
+from matplotlib.colors import LogNorm
+from matplotlib.lines import Line2D
 
 CADENCE, EXPOSURE, N_EXPOSURES = 12.1 / 1440, 66 / 86400, 8390  # days; one bulge survey season
 WD_MASS, WD_RADIUS = 0.725, 1.246  # Suns and Earth radii: the white dwarf of notebook 01
@@ -19,6 +23,15 @@ RADII = (1, 2, 4, 11)  # Earth radii
 TRIALS, EMPTY = 20, 6  # planets per radius and planet-free seasons, for each noise level
 BULGE = (("Top 1%", 0.024), ("Top 10%", 0.11), ("Typical", 0.55))  # notebook 01: noise per exposure
 COLORS = ("#257de0", "#f47230", "#00b894", "#7a4fbf")
+FLUX_LABEL = "Star's flux (% of normal, sky and neighbors subtracted)"
+FOLD_WINDOW = 40  # minutes on each side of mid-transit
+FOLD_BIN = 4  # minutes
+RESULTS = (
+    ("Right period", "#008367"),
+    ("Wrong period", "#7a4fbf"),
+    ("Not found", "#666666"),
+)
+SEARCH_SETTINGS = (CADENCE, EXPOSURE, N_EXPOSURES, PERIODS, DURATIONS.tolist(), STEP, CONFIDENT)
 
 
 def covered(d, p):
@@ -74,19 +87,31 @@ def draw(rng, noise, error):
     return (rng.choice(noise, N_EXPOSURES) + rng.normal(0, 0.2 * error, N_EXPOSURES)) / 1.04**0.5
 
 
-def season(task):
-    """One season: real noise drawn from a star's light curve, with or without a planet."""
-    seed, noise, gain, radius = task
+def build_season(seed, noise, gain, radius):
+    """Reconstruct the flux and injection from a (noise level, radius, trial) seed."""
     rng = np.random.default_rng(seed)
     error = 1.4826 * np.median(np.abs(noise - np.median(noise)))
     period, impact = 10 ** rng.uniform(np.log10(0.5), np.log10(3.5)), rng.uniform(0, 1)
     first = rng.uniform(0, period)
     lost = transits(period, radius, impact, first) if radius else np.zeros(N_EXPOSURES)
     flux = 1 + draw(rng, noise, error) - lost * (rng.choice(gain) if radius else 0)
+    return flux, error, lost, period, impact, first
+
+
+def season(task):
+    """Search a simulated season and record the fitted box and recovery result."""
+    flux, error, lost, period, impact, first = build_season(*task)
     snr, found, start, duration = search(flux, error)
-    phase = (TIMES - start + found / 2) % found - found / 2
-    inside = np.abs(phase) < duration / 2
-    row = dict(period=period, impact=impact, first=first, snr=snr, found_period=found)
+    inside = np.abs(phase_days(found, start)) < duration / 2
+    row = {
+        "period": period,
+        "impact": impact,
+        "first": first,
+        "snr": snr,
+        "found_period": found,
+        "found_start": start,
+        "found_duration": duration,
+    }
     row["exposures"] = int((lost > 0.1).sum())  # exposures that lose more than 10% of the light
     row["hit"] = bool(snr > CONFIDENT and (lost[inside] > 0).mean() > 0.5)
     row["right_period"] = bool(row["hit"] and abs(found / period - 1) < 0.002)
@@ -94,7 +119,7 @@ def season(task):
 
 
 def noise_levels(light_curves, stars, injected, picks):
-    """Relative noise of each sample star, and of three bulge cases scaled from the clear ones."""
+    """Relative noise of each sample star, and of three bulge cases scaled from the unblended ones."""
     flux = np.where(light_curves["lost"] <= fs.LOST_LIMIT, light_curves["flux"], np.nan)
     levels, pooled = [], []
     good = injected[injected.found & ~injected.bright_area]
@@ -116,13 +141,16 @@ def noise_levels(light_curves, stars, injected, picks):
 def recover(field, light_curves, stars, injected, picks):
     """Search every simulated season; saved in cache/<field>_planets.npz."""
     levels = noise_levels(light_curves, stars, injected, picks)
-    key = dict(
-        step="planets-v2",
-        light_curves=str(light_curves["settings"]),
-        picks=picks.star.tolist(),
-        search=(PERIODS, DURATIONS.tolist(), STEP, CONFIDENT),
-        planets=(RADII, TRIALS, EMPTY, WD_MASS, WD_RADIUS, BULGE),
-    )
+    key = {
+        "step": "planets-v3",
+        "light_curves": str(light_curves["settings"]),
+        "picks": picks.star.tolist(),
+        "noise_and_gain": [
+            [sha256(v[c].tobytes()).hexdigest() for c in ("noise", "gain")] for v in levels
+        ],
+        "search": SEARCH_SETTINGS,
+        "planets": (RADII, TRIALS, EMPTY, WD_MASS, WD_RADIUS, BULGE),
+    }
 
     def build():
         tasks, rows = [], []
@@ -130,7 +158,7 @@ def recover(field, light_curves, stars, injected, picks):
             for radius, n in ((0, EMPTY), *((r, TRIALS) for r in RADII)):
                 for k in range(n):
                     tasks.append(((i, radius, k), v["noise"], v["gain"], radius))
-                    rows.append(dict(level=i, radius=radius))
+                    rows.append({"level": i, "radius": radius, "trial": k})
         with fs.process_pool() as pool:
             out = pool.map(season, tasks, chunksize=4)
         d = pd.DataFrame(rows).join(pd.DataFrame(out))
@@ -199,21 +227,85 @@ def plot_recovery(trials):
     ax[0].plot([], [], "o", mfc="white", mec="k", label="Bulge noise levels")
     ax[0].set_ylabel("Share of injected planets (%)")
     ax[0].legend(loc="lower left")
-    rp.save(fig, "10_planet_recovery")
+    rp.save(fig, "12_planet_recovery")
 
 
-def plot_examples(light_curves, stars, injected, picks, examples):
+def phase_days(period, start):
+    return (TIMES - start + period / 2) % period - period / 2
+
+
+def plot_folded(ax, flux, lost, period, start):
+    """Draw individual exposures and 4-minute mean fluxes with standard errors."""
+    phase = phase_days(period, start) * 1440
+    near = (phase >= -FOLD_WINDOW) & (phase < FOLD_WINDOW)
+    phase, flux, in_transit = phase[near], 100 * flux[near], lost[near] > 0.1
+    ax.plot(phase[~in_transit], flux[~in_transit], ".", ms=2.5, c="0.65")
+    ax.plot(phase[in_transit], flux[in_transit], "o", ms=3.5, c="#f47230")
+    edges = np.arange(-FOLD_WINDOW, FOLD_WINDOW + FOLD_BIN, FOLD_BIN)
+    centers, means, errors = [], [], []
+    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+        values = flux[(phase >= lo) & (phase < hi)]
+        if not values.size:
+            continue
+        centers.append((lo + hi) / 2)
+        means.append(values.mean())
+        errors.append(values.std(ddof=1) / np.sqrt(values.size) if values.size > 1 else np.nan)
+    ax.errorbar(
+        centers,
+        means,
+        yerr=errors,
+        fmt="o",
+        c="#333333",
+        ms=3,
+        lw=0.8,
+        label="4-minute mean ± standard error",
+    )
+    ax.axhline(0, c="0.35", lw=0.7, label="Star fully blocked", zorder=1)
+    ax.set(xlim=(-FOLD_WINDOW, FOLD_WINDOW), xticks=(-40, -20, 0, 20, 40))
+
+
+def plot_examples(light_curves, stars, injected, picks, examples, *, field=None):
     """Season and folded light curve for each (level name, radius, period)."""
     levels = {v["name"]: v for v in noise_levels(light_curves, stars, injected, picks)}
+    key = {
+        "step": "planet-examples-v1",
+        "examples": examples,
+        "seed": 7,
+        "impact": 0.3,
+        "noise": [
+            (float(levels[name]["scatter"]), sha256(levels[name]["noise"].tobytes()).hexdigest())
+            for name, _, _ in examples
+        ],
+        "search": SEARCH_SETTINGS,
+        "white_dwarf": (WD_MASS, WD_RADIUS),
+    }
+
+    def build():
+        fluxes, losses, fits = [], [], []
+        for name, radius, period in examples:
+            v, rng = levels[name], np.random.default_rng(7)
+            first = rng.uniform(0, period)
+            lost = transits(period, radius, 0.3, first)
+            flux = 1 + draw(rng, v["noise"], v["scatter"]) - lost
+            fluxes.append(flux)
+            losses.append(lost)
+            fits.append(search(flux, v["scatter"]))
+        return {"flux": np.array(fluxes), "lost": np.array(losses), "fits": np.array(fits)}
+
+    result = build() if field is None else fs.cached(f"{field}_planet_examples", key, build)
     fig, ax = plt.subplots(
-        len(examples), 2, figsize=(13, 3 * len(examples)), width_ratios=(2, 1), layout="constrained"
+        len(examples),
+        2,
+        figsize=(13, 3.2 * len(examples)),
+        width_ratios=(2, 1),
+        squeeze=False,
+        layout="constrained",
     )
-    for (a, b), (name, radius, period) in zip(ax, examples, strict=True):
-        v, rng = levels[name], np.random.default_rng(7)
-        first = rng.uniform(0, period)
-        lost = transits(period, radius, 0.3, first)
-        flux = 1 + draw(rng, v["noise"], v["scatter"]) - lost
-        snr, found, start, _ = search(flux, v["scatter"])
+    for (a, b), (name, radius, period), flux, lost, fit in zip(
+        ax, examples, result["flux"], result["lost"], result["fits"], strict=True
+    ):
+        v = levels[name]
+        snr, found, start, _ = fit
         hit = lost > 0.1
         title = (
             f"{v['group']} {name}, {100 * v['scatter']:.1f}% scatter: "
@@ -221,13 +313,103 @@ def plot_examples(light_curves, stars, injected, picks, examples):
         )
         a.plot(TIMES[~hit], 100 * flux[~hit], ".", ms=1.5, c="0.65", label="Outside transit")
         a.plot(TIMES[hit], 100 * flux[hit], "o", ms=4, c="#f47230", label="In transit")
-        a.set(title=title, ylabel="Brightness (%)", xlim=(0, TIMES[-1]))
-        phase = ((TIMES - start + found / 2) % found - found / 2) * 1440
-        near = np.abs(phase) < 40
-        b.plot(phase[near & ~hit], 100 * flux[near & ~hit], ".", ms=3, c="0.65")
-        b.plot(phase[near & hit], 100 * flux[near & hit], "o", ms=4, c="#f47230")
-        b.set(title=f"Folded at {found:.4f} days, S/N {snr:.0f}", xlim=(-40, 40))
-    ax[0, 0].legend(loc="lower left", ncols=2, markerscale=2)
+        a.axhline(0, c="0.35", lw=0.7, zorder=1)
+        a.set(title=title, xlim=(0, TIMES[-1]))
+        plot_folded(b, flux, lost, found, start)
+        b.set_title(f"Folded at {found:.4f} days, S/N {snr:.0f}")
+    season_handles, _ = ax[0, 0].get_legend_handles_labels()
+    folded_handles, _ = ax[0, 1].get_legend_handles_labels()
+    fig.legend(
+        handles=season_handles + folded_handles,
+        loc="outside upper center",
+        ncols=4,
+        frameon=False,
+        markerscale=1.5,
+    )
     ax[-1, 0].set_xlabel("Days since the season began")
     ax[-1, 1].set_xlabel("Minutes from mid-transit")
+    fig.supylabel(FLUX_LABEL)
     rp.save(fig, "9_planet_examples")
+
+
+def plot_trial_grid(light_curves, stars, injected, picks, trials):
+    """Fold the trial closest to the median S/N in each noise and radius group."""
+    levels = noise_levels(light_curves, stars, injected, picks)
+    order = sorted(range(len(levels)), key=lambda i: levels[i]["scatter"])
+    fig, axes = plt.subplots(
+        len(levels),
+        len(RADII),
+        figsize=(13.5, 20),
+        sharex=True,
+        sharey="row",
+        layout="constrained",
+    )
+    for level, row in zip(order, axes, strict=True):
+        v = levels[level]
+        for radius, ax in zip(RADII, row, strict=True):
+            subset = trials[(trials.level == level) & (trials.radius == radius)]
+            trial = subset.loc[(subset.snr - subset.snr.median()).abs().idxmin()]
+            seed = (level, radius, int(trial.trial))
+            flux, _, lost, _, _, _ = build_season(seed, v["noise"], v["gain"], radius)
+            plot_folded(ax, flux, lost, trial.found_period, trial.found_start)
+            color = RESULTS[0 if trial.right_period else 1 if trial.hit else 2][1]
+            for spine in ax.spines.values():
+                spine.set(visible=True, color=color, linewidth=1.8)
+            ax.set_title(f"{trial.found_period:.3f} days · S/N {trial.snr:.2f}", fontsize=9)
+        label = v["name"].replace(", blended", " blended")
+        row[0].set_ylabel(f"{v['group']} {label}\n{100 * v['scatter']:.1f}% scatter", fontsize=9)
+    for radius, ax in zip(RADII, axes[0], strict=True):
+        ax.set_title(
+            f"{radius} Earth radi{'us' if radius == 1 else 'i'}\n{ax.get_title()}", fontsize=11
+        )
+    fig.supxlabel("Minutes from mid-transit")
+    fig.supylabel(FLUX_LABEL)
+    handles = [Line2D([], [], color=c, lw=2, label=label) for label, c in RESULTS]
+    handles += [
+        Line2D([], [], color="0.35", lw=0.7, label="Star fully blocked"),
+        Line2D([], [], color="#333333", marker="o", ls="none", label="4-minute mean"),
+    ]
+    fig.legend(handles=handles, loc="outside upper center", ncols=len(handles), frameon=False)
+    rp.save(fig, "10_planet_trial_grid")
+
+
+def plot_all_trials(trials):
+    """Plot the injected period and search S/N for every planet trial."""
+    fig, axes = plt.subplots(
+        2, 2, figsize=(11.5, 8), sharex=True, sharey=True, layout="constrained"
+    )
+    cmap = plt.get_cmap("viridis")
+    planets = trials[trials.radius > 0]
+    norm = LogNorm(vmin=100 * planets.scatter.min(), vmax=100 * planets.scatter.max())
+    for radius, ax in zip(RADII, axes.flat, strict=True):
+        d = planets[planets.radius == radius]
+        for selected, marker, filled in (
+            (d.right_period, "o", True),
+            (d.hit & ~d.right_period, "o", False),
+            (~d.hit, "x", True),
+        ):
+            group = d[selected]
+            color = cmap(norm(100 * group.scatter))
+            style = {"c": color} if filled else {"facecolors": "none", "edgecolors": color}
+            ax.scatter(group.period, group.snr, marker=marker, s=28, lw=0.9, **style)
+        ax.axhline(CONFIDENT, c="0.3", lw=0.9, ls="--")
+        ax.set(title=f"{radius} Earth radi{'us' if radius == 1 else 'i'}", yscale="log")
+    fig.supxlabel("Injected period (days)")
+    fig.supylabel("Signal-to-noise ratio at the best period")
+    colorbar = fig.colorbar(
+        plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes, label="Scatter per exposure (%)"
+    )
+    ticks = [norm.vmin, 5, 10, 20, norm.vmax]
+    colorbar.set_ticks(ticks, labels=[f"{v:g}" for v in ticks])
+    fig.legend(
+        handles=[
+            Line2D([], [], marker="o", c="0.25", ls="none", label=RESULTS[0][0]),
+            Line2D([], [], marker="o", c="0.25", mfc="none", ls="none", label=RESULTS[1][0]),
+            Line2D([], [], marker="x", c="0.25", ls="none", label=RESULTS[2][0]),
+            Line2D([], [], c="0.3", ls="--", label=f"Detection threshold (S/N {CONFIDENT})"),
+        ],
+        loc="outside upper center",
+        ncols=4,
+        frameon=False,
+    )
+    rp.save(fig, "11_all_planet_trials")
