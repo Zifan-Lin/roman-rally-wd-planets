@@ -130,12 +130,16 @@ def noise_levels(light_curves, stars, injected, picks):
         near = good[(good.mag - p.mag).abs() < 0.5]
         gain = 10 ** (0.4 * (near.found_mag - near.mag)).to_numpy()  # true over measured flux
         name = f"{p.mag:.2f}{', blended' if p.blended else ''}"
-        levels.append(dict(group="LMC", name=name, scatter=p.scatter, noise=y, gain=gain))
+        levels.append(
+            {"group": "LMC", "name": name, "scatter": p.scatter, "noise": y, "gain": gain}
+        )
         if not p.blended:
             pooled.append(y / p.scatter)
     for name, scatter in BULGE:
         noise = np.concatenate(pooled) * scatter
-        levels.append(dict(group="Bulge", name=name, scatter=scatter, noise=noise, gain=np.ones(1)))
+        levels.append(
+            {"group": "Bulge", "name": name, "scatter": scatter, "noise": noise, "gain": np.ones(1)}
+        )
     return levels
 
 

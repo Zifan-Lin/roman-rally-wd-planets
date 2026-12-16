@@ -17,6 +17,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import BoundedSemaphore
@@ -55,20 +56,21 @@ MEMORY_PER_WORKER = 4 * 1024**3
 LOST_LIMIT = 0.05
 
 FIELDS = {
-    "lmc": dict(
-        stamps="stamps.npz",
-        rows="catalog_rows.parquet",
-        psf="roman_wfi_epsf_0420.asdf",
-        psf_point=4,  # grid point of the PSF file nearest the field
-        injected_mags=(21, 27),
-        sky_box=60,  # stack cells
-        noise_edge=20,
-        sort_stems=True,
-        prepare_inputs=True,
-        color_bands=("F087", "F062"),
-        reference_stamp_origin=(2167, 2156),  # detector origin of the exposure 109 reference stamp
+    "lmc": {
+        "stamps": "stamps.npz",
+        "rows": "catalog_rows.parquet",
+        "psf": "roman_wfi_epsf_0420.asdf",
+        "psf_point": 4,  # grid point of the PSF file nearest the field
+        "injected_mags": (21, 27),
+        "sky_box": 60,  # stack cells
+        "noise_edge": 20,
+        "sort_stems": True,
+        "prepare_inputs": True,
+        "color_bands": ("F087", "F062"),
+        # Detector origin of the exposure 109 reference stamp.
+        "reference_stamp_origin": (2167, 2156),
         # sample stars: x, y, blended. Each has the typical scatter of similar stars.
-        picks=(
+        "picks": (
             (296.4, 138.2, False),
             (43.6, 322.0, False),
             (297.9, 332.9, False),
@@ -77,26 +79,26 @@ FIELDS = {
             (150.3, 288.5, True),
             (320.5, 40.6, True),
         ),
-        finding_views=((255, 225, 80), (30, 0, 200)),
-        spikes=((146.0, 59.1), (13.5, 46.9, 71.2)),  # brightest star, spike directions (deg)
-        depth_catalogs=(
+        "finding_views": ((255, 225, 80), (30, 0, 200)),
+        "spikes": ((146.0, 59.1), (13.5, 46.9, 71.2)),  # brightest star, spike directions (deg)
+        "depth_catalogs": (
             ("Bulge survey field, 29 Sep", "1054/L4/r0105402002001002021_0003", "#f47230"),
             ("LMC, this field, 17 Nov", "1018/L4/r0101801003001001109_0001", "#257de0"),
             ("Outskirts of M13, 4 Nov", "1055/L4/r0105502001001011001_0088", "#00b894"),
         ),
-    ),
-    "bulge": dict(
-        stamps="bulge_stamps.npz",
-        rows="bulge_rows.parquet",
-        observation_date="2026-09-29",  # reference rows have no exposure times
-        psf="roman_wfi_epsf_0420.asdf",
-        psf_point=4,
-        injected_mags=(18, 25),
-        sky_box=60,
-        noise_edge=20,
-        sort_stems=False,
-        prepare_inputs=False,
-    ),
+    },
+    "bulge": {
+        "stamps": "bulge_stamps.npz",
+        "rows": "bulge_rows.parquet",
+        "observation_date": "2026-09-29",  # reference rows have no exposure times
+        "psf": "roman_wfi_epsf_0420.asdf",
+        "psf_point": 4,
+        "injected_mags": (18, 25),
+        "sky_box": 60,
+        "noise_edge": 20,
+        "sort_stems": False,
+        "prepare_inputs": False,
+    },
 }
 LIMITS = (50, 20, 10, 7, 5, 5)  # detection limits of the successive rounds, in sigma
 ANGLES = 2880  # rays around each halo source
@@ -273,28 +275,28 @@ def load_exposures(field):
     maps = [(p[0] - p[1:].T @ inverse @ ref[0], p[1:].T @ inverse) for p in planes]
     c = groups[stems[middle]]
     catalog = pd.DataFrame(
-        dict(
-            x=c.x_psf - float(x0[middle]),
-            y=c.y_psf - float(y0[middle]),
-            mag=31.4 - 2.5 * np.log10(c.psf_flux.where(c.psf_flux > 0)),
-            ra=c.ra_psf,
-            dec=c.dec_psf,
-        )
+        {
+            "x": c.x_psf - float(x0[middle]),
+            "y": c.y_psf - float(y0[middle]),
+            "mag": 31.4 - 2.5 * np.log10(c.psf_flux.where(c.psf_flux > 0)),
+            "ra": c.ra_psf,
+            "dec": c.dec_psf,
+        }
     )
     n = sci.shape[-1]
     catalog = catalog[catalog.x.between(0, n - 1) & catalog.y.between(0, n - 1)]
-    return dict(
-        sci=sci,
-        err=err,
-        bad=bad,
-        maps=maps,
-        stems=stems,
-        catalog=catalog.reset_index(drop=True),
-        sky_origin=(ra, dec),
-        reference_plane=ref,
-        epoch=epoch,
-        input_keys=(_file_key(f["stamps"]), _file_key(f["rows"])),
-    )
+    return {
+        "sci": sci,
+        "err": err,
+        "bad": bad,
+        "maps": maps,
+        "stems": stems,
+        "catalog": catalog.reset_index(drop=True),
+        "sky_origin": (ra, dec),
+        "reference_plane": ref,
+        "epoch": epoch,
+        "input_keys": (_file_key(f["stamps"]), _file_key(f["rows"])),
+    }
 
 
 # ---------------------------------------------------------------- deep image
@@ -314,7 +316,7 @@ def stack(sci, err, bad, maps, size, strips=16):
     value, error = sci.reshape(len(sci), -1), err.reshape(len(err), -1)
     mean, sigma, count = np.zeros(n * n), np.ones(n * n), np.zeros(n * n, int)
     edges = np.linspace(0, n, strips + 1).astype(int) * n
-    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+    for lo, hi in pairwise(edges):
         q = (cell >= lo) & (cell < hi)
         c, v, e = cell[q] - lo, value[q].astype(float), error[q].astype(float)
         med = pd.Series(v).groupby(c).median().reindex(range(hi - lo)).values
@@ -331,7 +333,12 @@ def deep_image(field, ex):
     size = ex["sci"].shape[-1]
     return cached(
         f"{field}_stack",
-        dict(step="stack-v1", inputs=ex["input_keys"], stems=ex["stems"], bad_bit=DO_NOT_USE),
+        {
+            "step": "stack-v1",
+            "inputs": ex["input_keys"],
+            "stems": ex["stems"],
+            "bad_bit": DO_NOT_USE,
+        },
         lambda: dict(
             zip(
                 ("mean", "error", "empty"),
@@ -354,7 +361,7 @@ def psf_half_width(flux):
 
 def psf_pixels(cx, cy, h, n, s):
     o = np.arange(-h * s, h * s + 1)
-    i, j = int(round(cx)) + o, int(round(cy)) + o
+    i, j = round(cx) + o, round(cy) + o
     return i[(i >= 0) & (i < n)], j[(j >= 0) & (j < n)]
 
 
@@ -648,7 +655,7 @@ def search(st, psf, box, holes, limits=LIMITS, light=None, ripple=None):
     ci = np.clip(np.round(cells(x)).astype(int), 0, n - 1)
     cj = np.clip(np.round(cells(y)).astype(int), 0, n - 1)
     others = np.maximum(model[cj, ci] / peak - flux, 0)
-    stars = pd.DataFrame(dict(x=x, y=y, flux=flux, flux_err=err, mag=magnitude(flux)))
+    stars = pd.DataFrame({"x": x, "y": y, "flux": flux, "flux_err": err, "mag": magnitude(flux)})
     stars["own_light"] = flux / (
         flux + others
     )  # share of the light at the star's centre that is its own
@@ -666,7 +673,7 @@ def isolated_stars(stars, empty):
     x, y, f = stars.x.values, stars.y.values, stars.flux.values
     tree = cKDTree(np.c_[x, y])
     for k in np.flatnonzero(~stars.saturated):
-        i, j = int(round(cells(x[k]))), int(round(cells(y[k])))
+        i, j = round(cells(x[k])), round(cells(y[k]))
         if min(i, j) < 18 or max(i, j) + 18 >= len(empty):
             continue
         if empty[j - 8 : j + 9, i - 8 : i + 9].any():
@@ -769,18 +776,18 @@ def inside(mask, x, y):
 def find_stars(field, ex, st, gaia=None, *, point_limit=POINT_LIMITS[0]):
     f = FIELDS[field]
     off_image = off_image_gaia(gaia, ex, len(st["mean"]) / 2)
-    key = dict(
-        step="stars-v6",
-        stack=str(st["settings"]),
-        model=_file_key(f["psf"]),
-        psf_point=f["psf_point"],
-        sky_box=f["sky_box"],
-        limits=LIMITS,
-        glare=(RAY, ANGLES, SPIKE_LIMIT, HALO_FLOOR, GLARE_ERROR, GLARE_LIMIT),
-        off_image=(OFF_IMAGE, off_image.tolist()),
-        ripple=RIPPLE.tolist(),
-        zp=F146_ZP,
-    )
+    key = {
+        "step": "stars-v6",
+        "stack": str(st["settings"]),
+        "model": _file_key(f["psf"]),
+        "psf_point": f["psf_point"],
+        "sky_box": f["sky_box"],
+        "limits": LIMITS,
+        "glare": (RAY, ANGLES, SPIKE_LIMIT, HALO_FLOOR, GLARE_ERROR, GLARE_LIMIT),
+        "off_image": (OFF_IMAGE, off_image.tolist()),
+        "ripple": RIPPLE.tolist(),
+        "zp": F146_ZP,
+    }
 
     def build():
         holes = saturated_stars(st["empty"])
@@ -1010,7 +1017,7 @@ def _trial(task):
     sci, err, o = sci.copy(), err.copy(), np.arange(-12, 13)
     for i, (a, m) in enumerate(maps):
         for u, v, f in zip(*(a[:, None] + m @ np.vstack([x, y])), flux, strict=True):
-            p, q = int(round(u)) + o, int(round(v)) + o
+            p, q = round(u) + o, round(v) + o
             if min(p[0], q[0]) < 0 or max(p[-1], q[-1]) >= size:
                 continue
             s, z = f * np.clip(_EX["native"](q - v, p - u), 0, None), np.ix_(q, p)
@@ -1022,7 +1029,7 @@ def _trial(task):
     stars = trial_search(st, psf, box, holes, light, ripple)
     xy = np.c_[x, y]
     d, fitted = injection_match(stars, xy)
-    out = dict(x=x, y=y, mag=mag, found_mag=fitted, distance=d)
+    out = {"x": x, "y": y, "mag": mag, "found_mag": fitted, "distance": d}
     for limit in POINT_LIMITS:
         d, fitted = injection_match(stars[is_point_like(stars.point_contrast, limit)], xy)
         out[f"distance_{limit}"] = d
@@ -1048,14 +1055,14 @@ def injection_match(stars, xy):
 def completeness(field, ex, found, trials=4, *, point_limit=POINT_LIMITS[0]):
     """Repeat the search with injected stars and again on each half of the exposures."""
     f = FIELDS[field]
-    key = dict(
-        step="injections-v3",
-        stars=str(found["settings"]),
-        trials=trials,
-        injected_mags=f["injected_mags"],
-        variance=VARIANCE,
-        point_limits=POINT_LIMITS,
-    )
+    key = {
+        "step": "injections-v3",
+        "stars": str(found["settings"]),
+        "trials": trials,
+        "injected_mags": f["injected_mags"],
+        "variance": VARIANCE,
+        "point_limits": POINT_LIMITS,
+    }
 
     def build():
         tasks = [
@@ -1156,9 +1163,10 @@ def _color_exposure(fs, stem, ref, ra0, dec0, part):
         good = r < max(3 * np.median(r[good]), 0.02)
     x0, y0 = np.clip(np.round(np.array([1, 182, 182]) @ fit).astype(int) - BOX // 2, 0, 4088 - BOX)
     file = path.format("L2") + "_cal.asdf"
+    # Any failure in the optional row reader can fall back to the full archive image.
     try:
         im = _read_color_rows(fs, file, x0, y0)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         warnings.warn(
             f"Reading the full {stem} image after a row read failed ({exc}).",
             RuntimeWarning,
@@ -1185,15 +1193,15 @@ def color_image(fs, field, band, ex, exposures):
     if band not in FIELDS[field].get("color_bands", ()):
         raise ValueError(f"No program 1006 {band} exposures for {field}.")
     stems = list(exposures[exposures.band == band].exposure)
-    key = dict(
-        step="color-stack-v1",
-        cut=COLOR_VERSION,
-        band=band,
-        stems=stems,
-        inputs=ex["input_keys"],
-        box=BOX,
-        bad_bit=DO_NOT_USE,
-    )
+    key = {
+        "step": "color-stack-v1",
+        "cut": COLOR_VERSION,
+        "band": band,
+        "stems": stems,
+        "inputs": ex["input_keys"],
+        "box": BOX,
+        "bad_bit": DO_NOT_USE,
+    }
     digest = sha256(_settings_text(key).encode()).hexdigest()[:16]
     parts = CACHE / f"{field}_{band}_parts" / digest
 
@@ -1240,14 +1248,14 @@ def color_image(fs, field, band, ex, exposures):
 
 def add_color(field, band, st, stars, found, name="flux", *, reference=None):
     """Fit all F146 stars in the color stack and record the halo light at their positions."""
-    key = dict(
-        step="color-flux-v4",
-        stack=str(st["settings"]),
-        stars=stars.attrs["settings"],
-        halos=str(found["settings"]),
-        point_limit=stars.attrs.get("point_limit"),
-        reference=None if reference is None else str(reference["settings"]),
-    )
+    key = {
+        "step": "color-flux-v4",
+        "stack": str(st["settings"]),
+        "stars": stars.attrs["settings"],
+        "halos": str(found["settings"]),
+        "point_limit": stars.attrs.get("point_limit"),
+        "reference": None if reference is None else str(reference["settings"]),
+    }
     box = FIELDS[field]["sky_box"]
 
     def build():
@@ -1288,7 +1296,7 @@ def add_color(field, band, st, stars, found, name="flux", *, reference=None):
             if reference is None
             else reference["halo_floor"]
         )
-        halo_maps = dict(psf=psf_grid, light=light) if reference is None else {}
+        halo_maps = {"psf": psf_grid, "light": light} if reference is None else {}
         return dict(
             mag=31.4 - 2.5 * np.log10(np.where(f > 0, f * njy, np.nan)),
             snr=f / e,
@@ -1348,7 +1356,7 @@ def _photometry(task):
 
 def light_curves(field, ex, found, stars):
     """Flux, error and share of light on bad pixels: arrays of (exposure, star)."""
-    key = dict(step="light-curves-v2", stars=stars.attrs["settings"], inputs=ex["input_keys"])
+    key = {"step": "light-curves-v2", "stars": stars.attrs["settings"], "inputs": ex["input_keys"]}
 
     def build():
         n, args = len(ex["stems"]), (stars.x.values, stars.y.values, stars.flux.values)
@@ -1360,7 +1368,7 @@ def light_curves(field, ex, found, stars):
             field, _photometry, [(i, *args, usual, found["light"]) for i in range(n)]
         )
         flux, error, lost = (np.array(v, dtype="f4") for v in zip(*out, strict=True))
-        return dict(flux=flux, error=error, lost=lost)
+        return {"flux": flux, "error": error, "lost": lost}
 
     return cached(f"{field}_light_curves", key, build)
 
@@ -1401,7 +1409,7 @@ def white_dwarf_like(field, stars, predicted, predicted_colors):
                 f"No star within 0.7 px of the {field} sample star at ({x:.1f}, {y:.1f}) "
                 "in the middle-exposure stamp."
             )
-        picks.append(dict(star=d.idxmin(), blended=blended))
+        picks.append({"star": d.idxmin(), "blended": blended})
     picks = pd.DataFrame(picks).join(stars, on="star")
     picks["percent_brighter"] = np.interp(
         picks.mag, predicted.j_ab_high, predicted.percent_of_white_dwarfs.cumsum()
@@ -1439,14 +1447,14 @@ def catalog_comparison(ex, stars, found):
         selected = iso & cat.mag.between(m, m + 1)
         if selected.sum() > 4:
             offsets[m] = (np.median(dm[selected]), scatter(dm[selected]))
-    return dict(
-        stars=int(stars.point_like.sum()),
-        outside=len(counted),
-        catalog=len(cat),
-        outside_catalog=int(outside.sum()),
-        matched_catalog=int((outside & (d < 1)).sum()),
-        offsets=offsets,
-    )
+    return {
+        "stars": int(stars.point_like.sum()),
+        "outside": len(counted),
+        "catalog": len(cat),
+        "outside_catalog": int(outside.sum()),
+        "matched_catalog": int((outside & (d < 1)).sum()),
+        "offsets": offsets,
+    }
 
 
 def recovery_table(field, ex, found, injected, stars, bins):
@@ -1566,15 +1574,15 @@ def export_light_curves(field, ex, lc, picks):
         delay = times.light_travel_time(coord, kind="barycentric", ephemeris="builtin")
         frames.append(
             pd.DataFrame(
-                dict(
-                    star=p.star,
-                    f146=p.mag,
-                    bjd_tdb=(times.tdb + delay).jd,
-                    flux=y / np.nanmedian(y[lost <= LOST_LIMIT]),
-                    flux_err=p.scatter,
-                    lost_light_percent=100 * lost,
-                    flag=lost > LOST_LIMIT,
-                )
+                {
+                    "star": p.star,
+                    "f146": p.mag,
+                    "bjd_tdb": (times.tdb + delay).jd,
+                    "flux": y / np.nanmedian(y[lost <= LOST_LIMIT]),
+                    "flux_err": p.scatter,
+                    "lost_light_percent": 100 * lost,
+                    "flag": lost > LOST_LIMIT,
+                }
             )
         )
     curves = pd.concat(frames, ignore_index=True)
@@ -1634,9 +1642,11 @@ def plot_catalog_depth(archive, field, predicted):
             counts.append(np.histogram(mag.dropna(), edges)[0])
             sizes.append(len(flux))
             limits.append(mag.quantile(0.95))
-        return dict(counts=counts, sizes=sizes, limits=limits)
+        return {"counts": counts, "sizes": sizes, "limits": limits}
 
-    data = cached(f"{field}_catalog_depth", dict(step="catalog-depth-v1", catalogs=entries), build)
+    data = cached(
+        f"{field}_catalog_depth", {"step": "catalog-depth-v1", "catalogs": entries}, build
+    )
     fig, ax = plt.subplots(
         2, 1, figsize=(10, 8), sharex=True, height_ratios=(1.7, 1), layout="constrained"
     )
