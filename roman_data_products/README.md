@@ -43,26 +43,33 @@ filenames already in use retain their original names across the notebook's secti
 ## Finding fainter stars
 
 [Open Finding the Faint Stars That Roman's Catalogs Miss](find_faint_stars.ipynb).
-The notebook stacks the 216 LMC exposures, searches for stars below the single-exposure
-catalog limit, then measures their light curves. It uses two more filters to choose seven LMC
-stars as stand-ins for the simulated bulge white dwarfs. The magnitude panels show the
-Lin & Daylan (2026) sample through its limit of $J_{\mathrm{AB}} = 25.91$, and the
-table's percentages refer to that sample. The notebook uses color ranges we calculated
-separately from model spectra and dust.
+The notebook stacks the 216 LMC exposures, subtracts the halos and diffraction spikes of
+saturated stars, and searches below the single-exposure catalog limit. It measures light
+curves and uses two more filters to choose seven WD-like sample stars. It uses their noise
+to simulate a 70-day bulge survey season and test the recovery of injected planets.
 
-Run the cells in order from this folder. The first run takes about six minutes on a laptop
-with `cache/catalog_rows.parquet`, `cache/stamps.npz` and `cache/roman_wfi_epsf_0420.asdf`
-already present from the first notebook. Building those inputs adds about 20 minutes.
-Later runs take a few seconds. Set `faint_stars.WORKERS` lower if the default of up to four
-processes uses too much memory. The two compute-heavy steps can use about 10 GB.
+The magnitude panels show the Lin & Daylan (2026) sample through its limit of
+$J_{\mathrm{AB}} = 25.9$. The table's percentages refer to that sample. The color ranges
+come from a separate calculation using model spectra and dust.
+
+Run the cells in order from this folder. With the input cache from the first notebook and
+the color stacks in place, allow about 15 minutes on a laptop, and up to an hour on the Nexus, the first time; about a minute later.
+Building the input cache from the public archive adds about 20 minutes. Each step saves its result, so an interrupted run picks up at the step
+it was on. The injected-star tests and light-curve fits use up to four worker processes and
+can take about 10 GB of memory together. Lower `faint_stars.WORKERS` to use less memory.
+
+The Gaia comparison uses `lmc_gaia_dr4.csv`, with astrometry and photometry from Gaia DR4
+(ESA/Gaia/DPAC). The query selected all entries from `gaiadr4.gaia_source` within 0.0095° of
+RA 80.55666°, Dec −69.76401°.
 
 The notebook stores these results in `cache/`.
 
 - `lmc_catalog_depth.npz` contains the three catalog histograms.
-- `lmc_stack.npz`, `lmc_stars.npz` and `lmc_fakes.npz` contain the F146 stack, detections and fake-star tests.
-- `lmc_light_curves.npz` contains the F146 measurements.
+- `lmc_stack.npz`, `lmc_stars.npz` and `lmc_injected.npz` contain the F146 stack, detections and injected-star tests.
 - `lmc_F087.npz` and `lmc_F062.npz` contain the color stacks. Interrupted downloads resume from completed cutouts, which are removed after stacking.
-- `lmc_F087_flux.npz` and `lmc_F062_flux.npz` contain the measurements in those stacks.
+- `lmc_F087_flux.npz` and `lmc_F062_flux.npz` contain color measurements for the revised search. The corresponding files ending in `_before_flux.npz` contain measurements for the first pass.
+- `lmc_light_curves.npz` contains the F146 measurements.
 - `white_dwarf_like_light_curves.csv` holds the seven normalized light curves with BJD_TDB times and flags.
+- `lmc_planets.npz` contains the planet recovery trials.
 
-The notebook saves its six figures under `figures/`.
+The notebook saves ten figures under `figures/`.
