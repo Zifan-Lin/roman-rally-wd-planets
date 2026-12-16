@@ -45,18 +45,19 @@ filenames already in use retain their original names across the notebook's secti
 [Open Finding the Faint Stars That Roman's Catalogs Miss](find_faint_stars.ipynb).
 The notebook stacks the 216 LMC exposures, subtracts the halos and diffraction spikes of
 saturated stars, and searches below the single-exposure catalog limit. It measures light
-curves and uses two more filters to choose seven WD-like sample stars. It uses their noise
-to simulate a 70-day bulge survey season and test the recovery of injected planets.
+curves for a 70-day bulge transit recovery experiment. The experimental search misses one
+of the seven sample stars and falls short of the faint-star recovery targets.
 
 The magnitude panels show the Lin & Daylan (2026) sample through its limit of
 $J_{\mathrm{AB}} = 25.9$. The table's percentages refer to that sample. The color ranges
 come from a separate calculation using model spectra and dust.
 
-Run the cells in order from this folder. With the input cache from the first notebook and
-the color stacks in place, allow about 15 minutes on a laptop, and up to an hour on the Nexus, the first time; about a minute later.
-Building the input cache from the public archive adds about 20 minutes. Each step saves its result, so an interrupted run picks up at the step
-it was on. The injected-star tests and light-curve fits use up to four worker processes and
-can take about 10 GB of memory together. Lower `faint_stars.WORKERS` to use less memory.
+Run the cells in order from this folder. Use the medium Nexus server for a rebuild.
+The medium server has 8 CPUs and 64 GB of RAM and can use 8 workers. The small server
+has 2 CPUs and 16 GB of RAM and can use 2 workers. The notebook uses up to 8 workers,
+with at most one per available CPU and one per 4 GiB of usable RAM, with a minimum of one worker. Set
+`faint_stars.WORKERS = 2` in the setup cell to cap the worker count at two.
+Each step reuses a matching cache. Color-stack downloads resume from completed cutouts.
 
 The Gaia comparison uses `lmc_gaia_dr4.csv`, with astrometry and photometry from Gaia DR4
 (ESA/Gaia/DPAC). The query selected all entries from `gaiadr4.gaia_source` within 0.0095° of

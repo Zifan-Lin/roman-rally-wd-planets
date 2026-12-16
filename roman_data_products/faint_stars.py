@@ -7,8 +7,11 @@ upstream steps. Positions are in pixels of the middle exposure. Fluxes are in DN
 import json
 import multiprocessing as mp
 import os
+import re
 import shutil
 import struct
+import subprocess
+import sys
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -47,7 +50,8 @@ ROOT = "stpubdata/roman/public"
 F146_ZP = 31.4 - 2.5 * np.log10(54.78)  # AB magnitude of 1 DN/s
 DO_NOT_USE = 1
 KNOWN_WHITE_DWARF = 4657977695738959104  # Gaia DR4, G = 16.1, in the middle of the field
-WORKERS = min(4, os.cpu_count() or 1)
+WORKERS = 8  # Lower this to cap the automatic worker count.
+MEMORY_PER_WORKER = 4 * 1024**3
 LOST_LIMIT = 0.05
 
 FIELDS = {
@@ -166,6 +170,25 @@ def table(d):
 
 
 # ---------------------------------------------------------------- inputs
+def _input_catalogs(archive, path):
+    """Use the full LMC catalog cache or build it in exposure order."""
+    if path.exists():
+        rows = pd.read_parquet(path)
+        stems = sorted(rows.stem.unique())
+        if len(stems) >= rp.N_SERIES:
+            print(f"Using {path}: {len(stems)} exposures.")
+            return rows[rows.stem.isin(stems[: rp.N_SERIES])]
+    with ThreadPoolExecutor(worker_count()) as pool:
+        rows = pd.concat(
+            pool.map(lambda n: rp._one_catalog(archive, n), range(1, rp.N_SERIES + 1)),
+            ignore_index=True,
+        )
+    with _atomic_output(path) as tmp:
+        rows.to_parquet(tmp)
+    print(f"Read {rp.N_SERIES} catalogs; kept {len(rows):,} rows and saved them to {path}.")
+    return rows
+
+
 def prepare_inputs(archive, field):
     """Build the LMC inputs with the first notebook's helpers, or check supplied field inputs."""
     settings = FIELDS[field]
@@ -178,9 +201,11 @@ def prepare_inputs(archive, field):
         return
     if not settings["prepare_inputs"]:
         raise FileNotFoundError(f"Missing supplied {field} inputs: {', '.join(map(str, missing))}")
-    rows = rp.read_catalogs(archive)
+    rows = _input_catalogs(archive, CACHE / settings["rows"])
     curves = rp.catalog_light_curves(rows)
-    stamps = rp.cut_stamps(archive, curves)
+    stamps = rp.cut_stamps(
+        archive, curves, cache=CACHE / settings["stamps"], threads=worker_count()
+    )
     if CACHE / settings["psf"] in missing:
         rp.roman_psf(archive, stamps, rp.star_positions(curves, stamps), verbose=False)
 
@@ -835,19 +860,143 @@ def _start(field):
     _EX.update(load_exposures(field), field=field, native=roman_model(field)[0])
 
 
-def run_parallel(field, job, tasks):
-    """Run tasks in worker processes with one numerical thread per process."""
+def _available_cpus():
+    affinity = getattr(os, "sched_getaffinity", None)
+    if affinity is not None:
+        try:
+            return len(affinity(0))
+        except OSError:
+            pass
+    return getattr(os, "process_cpu_count", lambda: None)() or os.cpu_count() or 1
+
+
+def _physical_memory():
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return pages * size
+    except (AttributeError, OSError, ValueError):
+        pass
+    if sys.platform == "darwin":
+        try:
+            return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=2))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _kernel_path(value):
+    """Decode octal escapes in mountinfo paths."""
+    return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value))
+
+
+def _cgroup_dirs(proc=Path("/proc/self")):
+    """Yield controller, version and ancestor paths for the process's Linux cgroups."""
+    try:
+        membership = (proc / "cgroup").read_text().splitlines()
+        mounts = (proc / "mountinfo").read_text().splitlines()
+    except OSError:
+        return
+    groups = {}
+    for line in membership:
+        _, controllers, name = line.split(":", 2)
+        groups.update({controller: Path(name) for controller in controllers.split(",")})
+    for line in mounts:
+        location, _, filesystem = line.partition(" - ")
+        kind, _, options = filesystem.split()
+        if kind not in ("cgroup", "cgroup2"):
+            continue
+        _, _, _, root, mount, *_ = location.split()
+        root, mount = _kernel_path(root), _kernel_path(mount)
+        v2 = kind == "cgroup2"
+        for controller in ("cpu", "memory"):
+            group = groups.get("" if v2 else controller)
+            if group is None or (not v2 and controller not in options.split(",")):
+                continue
+            if group.is_relative_to(root):
+                relative = group.relative_to(root)
+            elif group == Path("/"):
+                # In a private cgroup namespace the mounted subtree can appear as process root.
+                relative = Path(".")
+            else:
+                continue
+            path = mount / relative
+            if ".." in relative.parts:
+                path = mount
+            yield controller, v2, path
+            for parent in path.parents:
+                if not parent.is_relative_to(mount):
+                    break
+                yield controller, v2, parent
+
+
+def _kernel_value(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _cgroup_limits(proc=Path("/proc/self")):
+    """Return the strictest whole-worker CPU quota and hard memory limit, if present."""
+    cpus, memory = [], []
+    for controller, v2, path in _cgroup_dirs(proc):
+        try:
+            if controller == "memory":
+                limit = int(_kernel_value(path / ("memory.max" if v2 else "memory.limit_in_bytes")))
+                if 0 <= limit < 2**60:  # v1 represents unlimited with a very large integer
+                    memory.append(limit)
+            else:
+                if v2:
+                    quota, period = map(int, _kernel_value(path / "cpu.max").split())
+                else:
+                    quota = int(_kernel_value(path / "cpu.cfs_quota_us"))
+                    period = int(_kernel_value(path / "cpu.cfs_period_us"))
+                if quota > 0 and period > 0:
+                    cpus.append(quota // period)
+        except ValueError:  # missing files and unlimited v2 values
+            continue
+    return min(cpus, default=None), min(memory, default=None)
+
+
+def worker_count():
+    """Recheck CPU and RAM limits at each pool creation, with at least one worker."""
+    cpus, memory = _available_cpus(), _physical_memory()
+    if sys.platform.startswith("linux"):
+        quota, memory_limit = _cgroup_limits()
+        if quota is not None:
+            cpus = min(cpus, quota)
+        if memory is not None and memory_limit is not None:
+            memory = min(memory, memory_limit)
+    memory_slots = 1 if memory is None else memory // MEMORY_PER_WORKER
+    return max(1, min(8, WORKERS, cpus, memory_slots))
+
+
+@contextmanager
+def process_pool(*, initializer=None, initargs=()):
+    """Spawn ordered CPU workers with one numerical thread per process."""
+    workers = worker_count()
+    print(f"Using {workers} worker process{'es' if workers != 1 else ''}.", flush=True)
     keys = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
     before = {k: os.environ.get(k) for k in keys}
-    os.environ.update({k: "1" for k in keys})
+    os.environ.update(dict.fromkeys(keys, "1"))
     try:
         with mp.get_context("spawn").Pool(
-            min(4, WORKERS), initializer=_start, initargs=(field,)
+            workers, initializer=initializer, initargs=initargs
         ) as pool:
-            return list(pool.imap(job, tasks))
+            yield pool
     finally:
         for k, v in before.items():
-            os.environ.pop(k) if v is None else os.environ.update({k: v})
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def run_parallel(field, job, tasks):
+    with process_pool(initializer=_start, initargs=(field,)) as pool:
+        return list(pool.imap(job, tasks))
 
 
 # ---------------------------------------------------------------- completeness
@@ -1077,7 +1226,7 @@ def color_image(fs, field, band, ex, exposures):
             f"{band}: {len(paths) - len(pending)} of {len(paths)} cutouts already saved.",
             flush=True,
         )
-        with ThreadPoolExecutor(8) as pool:
+        with ThreadPoolExecutor(worker_count()) as pool:
             list(pool.map(lambda a: _color_exposure(*a), pending))
         d = []
         for path in paths:

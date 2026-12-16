@@ -1,7 +1,5 @@
 """Inject transiting planets into season-long light curves and search for them."""
 
-import multiprocessing as mp
-
 import faint_stars as fs
 import matplotlib.pyplot as plt
 import numpy as np
@@ -133,7 +131,7 @@ def recover(field, light_curves, stars, injected, picks):
                 for k in range(n):
                     tasks.append(((i, radius, k), v["noise"], v["gain"], radius))
                     rows.append(dict(level=i, radius=radius))
-        with mp.get_context("spawn").Pool(min(4, fs.WORKERS)) as pool:
+        with fs.process_pool() as pool:
             out = pool.map(season, tasks, chunksize=4)
         d = pd.DataFrame(rows).join(pd.DataFrame(out))
         return {c: d[c].to_numpy() for c in d}

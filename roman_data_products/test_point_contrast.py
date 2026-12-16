@@ -1,6 +1,9 @@
-"""Known answers for the faint-star point-like check."""
+"""Known answers for faint-star contrast and worker limits."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import faint_stars as fs
 import numpy as np
@@ -41,6 +44,136 @@ class PointContrastTest(unittest.TestCase):
         image = 30 * self.star(x[0], y) + 10 * self.star(x[1], y)
         ratio = self.ratios(image, x, [y, y], [30, 10])
         self.assertAlmostEqual(ratio[1], 1)
+
+
+class WorkerCountTest(unittest.TestCase):
+    def test_worker_caps(self):
+        gib = 1024**3
+        cases = (
+            (2, 16 * gib, None, None, 8, 2),
+            (8, 64 * gib, None, None, 8, 8),
+            (24, 128 * gib, None, None, 24, 8),
+            (8, 10 * gib, None, None, 8, 2),
+            (16, 64 * gib, 2, None, 8, 2),
+            (16, 64 * gib, None, 15 * gib, 8, 3),
+            (16, 64 * gib, None, None, 3, 3),
+            (8, 2 * gib, None, None, 8, 1),
+            (8, None, None, None, 8, 1),
+            (8, None, None, 64 * gib, 8, 1),
+            (8, 64 * gib, 0, None, 8, 1),
+        )
+        for cpus, memory, quota, limit, manual, expected in cases:
+            with (
+                self.subTest(cpus=cpus, memory=memory, quota=quota, limit=limit, manual=manual),
+                patch.object(fs.sys, "platform", "linux"),
+                patch.object(fs, "_available_cpus", return_value=cpus),
+                patch.object(fs, "_physical_memory", return_value=memory),
+                patch.object(fs, "_cgroup_limits", return_value=(quota, limit)),
+                patch.object(fs, "WORKERS", manual),
+            ):
+                self.assertEqual(fs.worker_count(), expected)
+
+    def test_cpu_affinity_and_fallback(self):
+        with patch.object(fs.os, "sched_getaffinity", return_value={1, 4}, create=True):
+            self.assertEqual(fs._available_cpus(), 2)
+        with (
+            patch.object(fs.os, "sched_getaffinity", side_effect=OSError, create=True),
+            patch.object(fs.os, "process_cpu_count", return_value=3, create=True),
+        ):
+            self.assertEqual(fs._available_cpus(), 3)
+
+    def test_mac_memory_fallback(self):
+        with (
+            patch.object(fs.sys, "platform", "darwin"),
+            patch.object(fs.os, "sysconf", side_effect=ValueError),
+            patch.object(fs.subprocess, "check_output", return_value=b"17179869184"),
+        ):
+            self.assertEqual(fs._physical_memory(), 16 * 1024**3)
+
+    def test_cgroup_v2_affinity_quota_and_memory_hierarchy(self):
+        with TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            mount = proc / "test mount"
+            leaf = mount / "slice" / "job"
+            leaf.mkdir(parents=True)
+            escaped = str(mount).replace(" ", r"\040")
+            (proc / "cgroup").write_text("0::/slice/job\n")
+            (proc / "mountinfo").write_text(f"1 0 0:1 / {escaped} rw - cgroup2 cgroup rw\n")
+            (leaf / "cpu.max").write_text("max 100000")
+            (leaf / "memory.max").write_text("max")
+            (leaf.parent / "cpu.max").write_text("275000 100000")
+            (mount / "cpu.max").write_text("800000 100000")
+            (mount / "memory.max").write_text(str(10 * 1024**3))
+            self.assertEqual(fs._cgroup_limits(proc), (2, 10 * 1024**3))
+
+    def test_cgroup_v1_bind_mounts_cpu_and_memory(self):
+        with TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            cpu, memory = proc / "cpu", proc / "memory"
+            (cpu / "job").mkdir(parents=True)
+            (memory / "job").mkdir(parents=True)
+            (proc / "cgroup").write_text("4:memory:/parent/job\n3:cpu,cpuacct:/parent/job\n")
+            (proc / "mountinfo").write_text(
+                f"1 0 0:1 /parent {cpu} rw - cgroup cgroup rw,cpu,cpuacct\n"
+                f"2 0 0:2 /parent {memory} rw - cgroup cgroup rw,memory\n"
+            )
+            (cpu / "job" / "cpu.cfs_quota_us").write_text("-1")
+            (cpu / "job" / "cpu.cfs_period_us").write_text("100000")
+            (cpu / "cpu.cfs_quota_us").write_text("325000")
+            (cpu / "cpu.cfs_period_us").write_text("100000")
+            (memory / "job" / "memory.limit_in_bytes").write_text(str(2**63 - 4096))
+            (memory / "memory.limit_in_bytes").write_text(str(8 * 1024**3))
+            self.assertEqual(fs._cgroup_limits(proc), (3, 8 * 1024**3))
+
+    def test_catalog_order_cache_reuse_and_stamp_worker_cap(self):
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            settings = fs.FIELDS["lmc"]
+            (cache / settings["psf"]).touch()
+            rows_path = cache / settings["rows"]
+            pd.DataFrame({"stem": ["stale_partial_cache"]}).to_parquet(rows_path)
+
+            def catalog(archive, n):
+                return pd.DataFrame({"stem": [f"{n:03d}"], "value": [n]})
+
+            def stamp(archive, n, x, y, path):
+                image = np.full((2, 2), n)
+                np.savez(
+                    path, sci=image, err=np.ones_like(image), dq=np.zeros_like(image), x0=x, y0=y
+                )
+
+            curve_rows = {
+                "stems": ["001", "002", "003"],
+                "x_psf": np.arange(3).reshape(3, 1),
+                "y_psf": np.arange(3).reshape(3, 1),
+            }
+            with (
+                patch.object(fs, "CACHE", cache),
+                patch.object(fs, "worker_count", return_value=2) as limit,
+                patch.object(fs.rp, "N_SERIES", 3),
+                patch.object(fs.rp, "_one_catalog", side_effect=catalog) as read,
+                patch.object(fs.rp, "catalog_light_curves", return_value=curve_rows) as curves,
+                patch.object(fs.rp, "cut_stamps", wraps=fs.rp.cut_stamps) as cut,
+                patch.object(fs.rp, "_stamp", side_effect=stamp) as cut_one,
+            ):
+                archive = object()
+                fs.prepare_inputs(archive, "lmc")
+                self.assertEqual(read.call_count, 3)
+                self.assertEqual(cut_one.call_count, 3)
+                cut.assert_called_once_with(
+                    archive, curves.return_value, cache=cache / settings["stamps"], threads=2
+                )
+                self.assertEqual(limit.call_count, 2)  # catalogs and stamps
+                self.assertEqual(pd.read_parquet(rows_path).value.tolist(), [1, 2, 3])
+                with np.load(cache / settings["stamps"]) as stamps:
+                    np.testing.assert_array_equal(stamps["sci"][:, 0, 0], [1, 2, 3])
+                written = rows_path.stat().st_mtime_ns
+                self.assertEqual(fs._input_catalogs(archive, rows_path).value.tolist(), [1, 2, 3])
+                fs.prepare_inputs(archive, "lmc")
+                self.assertEqual(read.call_count, 3)
+                self.assertEqual(cut_one.call_count, 3)
+                self.assertEqual(rows_path.stat().st_mtime_ns, written)
+                self.assertEqual(limit.call_count, 2)
 
 
 if __name__ == "__main__":
