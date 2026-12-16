@@ -1417,7 +1417,7 @@ def outside_bright_areas(stars):
     return ~stars.bright_area & ~stars.saturated & stars.point_like
 
 
-def clear_stars(stars):
+def unblended_stars(stars):
     return stars.clean & (stars.own_light > 0.7) & (stars.nearest > 2)
 
 
@@ -1481,19 +1481,25 @@ def recovery_table(field, ex, found, injected, stars, bins):
 
 def noise_table(stars, bins):
     rows = []
-    clear = clear_stars(stars)
+    unblended = unblended_stars(stars)
     for lo, hi in bins:
         q = stars.mag.between(lo, hi)
         rows.append(
             (
                 f"{lo:.1f}–{hi:.1f}",
                 100 * stars.scatter[q & stars.clean].median(),
-                100 * stars.scatter[q & clear].median(),
-                100 * stars.expected[q & clear].median(),
+                100 * stars.scatter[q & unblended].median(),
+                100 * stars.expected[q & unblended].median(),
             )
         )
     return pd.DataFrame(
-        rows, columns=("F146", "All stars (%)", "Clear stars (%)", "Expected from pixel errors (%)")
+        rows,
+        columns=(
+            "F146",
+            "Scatter, all stars (% of the star's flux)",
+            "Scatter, unblended stars (% of the star's flux)",
+            "Expected, unblended stars (% of the star's flux)",
+        ),
     )
 
 
@@ -1573,9 +1579,13 @@ def export_light_curves(field, ex, lc, picks):
         )
     curves = pd.concat(frames, ignore_index=True)
     path = CACHE / "white_dwarf_like_light_curves.csv"
-    with _atomic_output(path) as tmp:
-        curves.to_csv(tmp, index=False)
-    print(f"Saved {len(curves):,} measurements to {path}.")
+    csv = curves.to_csv(index=False)
+    if path.exists() and path.read_text() == csv:
+        print(f"Using {path}.")
+    else:
+        with _atomic_output(path) as tmp:
+            tmp.write_text(csv)
+        print(f"Saved {len(curves):,} measurements to {path}.")
     return curves
 
 
@@ -1672,7 +1682,21 @@ def plot_finding_stars(field, ex, st, found, stars):
         "Stack after subtracting our stars",
     )
     grid = np.arange(len(st["mean"])) / 2 - 0.25
+    searched = ~(st["empty"] | found["bright"])
+    counted = ok & ~inside(st["empty"], stars.x, stars.y)
     for r, (x0, y0, width) in enumerate(FIELDS[field]["finding_views"]):
+        x_cells = (grid >= x0) & (grid < x0 + width)
+        y_cells = (grid >= y0) & (grid < y0 + width)
+        area = (searched & np.outer(y_cells, x_cells)).sum() / 4
+        in_view = (
+            counted
+            & (stars.x >= x0)
+            & (stars.x < x0 + width)
+            & (stars.y >= y0)
+            & (stars.y < y0 + width)
+        )
+        density = 1000 * in_view.sum() / area if area else np.nan
+        print(f"Figure 2, row {r + 1}: {density:.1f} stars per 1,000 searched square pixels.")
         for a, im, name in zip(ax[r], images, names, strict=True):
             a.imshow(np.arcsinh(im), cmap="gray", vmin=-0.5, vmax=4.5, extent=_extent(ex))
             a.set_facecolor("0.45")  # no data, or not searched
@@ -1705,8 +1729,15 @@ def plot_finding_stars(field, ex, st, found, stars):
             label="Saturated star",
         )
     ax[1, 0].plot([], [], c="#f2a600", label="Area not searched")
-    for a in ax[:, :2].ravel():
-        a.legend(loc="upper left", fontsize=9)
+    catalog_handles, _ = ax[1, 0].get_legend_handles_labels()
+    search_handles, _ = ax[0, 1].get_legend_handles_labels()
+    fig.legend(
+        handles=catalog_handles + search_handles,
+        loc="outside upper center",
+        ncols=5,
+        frameon=False,
+        fontsize=10,
+    )
     rp.save(fig, "2_finding_stars")
 
 
@@ -1835,7 +1866,6 @@ def plot_gaia(field, stars, gaia, matched, picks):
     )
     ax[1].legend(frameon=False)
     rp.save(fig, "7_gaia")
-    return len(m), m[["pmra", "pmdec"]].median()
 
 
 def plot_before_after(field, ex, st, found, before, stars):
@@ -1849,13 +1879,13 @@ def plot_before_after(field, ex, st, found, before, stars):
                 row[0],
                 np.where(st["empty"], np.nan, sky),
                 before,
-                "Before — empirical core and Roman PSF wings",
+                "Halos left in",
             ),
             (
                 row[1],
                 np.where(found["bright"], np.nan, sky - found["light"]),
                 stars[outside_bright_areas(stars)],
-                "After: halos and spikes subtracted first",
+                "Halos subtracted",
             ),
         ):
             a.imshow(np.arcsinh(image), cmap="gray", vmin=-0.5, vmax=4.5, extent=e)
@@ -1877,7 +1907,8 @@ def plot_before_after(field, ex, st, found, before, stars):
         grid = np.arange(len(st["mean"])) / 2 - 0.25
         row[1].contour(grid, grid, found["bright"], [0.5], colors="#f2a600", linewidths=1.5)
         row[0].set_ylabel("Reference y (pixels)")
-    ax[0, 0].legend(loc="upper left")
+    handles, _ = ax[0, 0].get_legend_handles_labels()
+    fig.legend(handles=handles, loc="outside upper center", ncols=3, frameon=False)
     rp.save(fig, "3_before_after")
 
 
@@ -1929,17 +1960,17 @@ def plot_light_curve_noise(field, stars, predicted, picks):
         2, 1, figsize=(10, 8), sharex=True, height_ratios=(2.2, 1), layout="constrained"
     )
     s = stars.clean
-    clear = clear_stars(stars)
+    unblended = unblended_stars(stars)
     lo, hi = FIELDS[field]["injected_mags"]
     edges = np.arange(lo - 2, hi - 1.24, 0.25)
-    bins = [stars[clear & stars.mag.between(m, m + 0.25)] for m in edges]
+    bins = [stars[unblended & stars.mag.between(m, m + 0.25)] for m in edges]
     ax[0].plot(stars.mag[s], 100 * stars.scatter[s], ".", ms=2, c="0.75", label="All usable stars")
     ax[0].plot(
         edges + 0.125,
         [100 * v.scatter.median() for v in bins],
         c=BLUE,
         lw=2,
-        label="Clear stars, median",
+        label="Unblended stars, median",
     )
     ax[0].plot(
         edges + 0.125,
@@ -1950,7 +1981,7 @@ def plot_light_curve_noise(field, stars, predicted, picks):
         label="Expected from the pixel errors",
     )
     for mask, marker, color, legend_text in (
-        (~picks.blended, "o", ORANGE, "Clear sample stars"),
+        (~picks.blended, "o", ORANGE, "Unblended sample stars"),
         (picks.blended, "D", GREEN, "Blended sample stars"),
     ):
         ax[0].plot(
@@ -2019,55 +2050,65 @@ def plot_colors(field, stars, similar, predicted_colors, picks):
 
 def plot_white_dwarf_like_light_curves(field, ex, st, picks, curves):
     _, hours = _exposure_times(field, ex)
-    fig, axes = plt.subplots(
-        len(picks), 2, figsize=(13, 15), width_ratios=(1, 8), layout="constrained"
+    fig = plt.figure(figsize=(13, 15.5), layout="constrained")
+    groups = (
+        ("Unblended", picks[~picks.blended], BLUE, ORANGE),
+        ("Blended", picks[picks.blended], GREEN, GREEN),
     )
+    heights = [size for _, group, _, _ in groups for size in (0.28, *([1] * len(group)))]
+    grid = fig.add_gridspec(len(heights), 2, width_ratios=(1, 8), height_ratios=heights)
     image = np.where(st["empty"], np.nan, st["mean"])
-    for (c, a), p in zip(axes, picks.itertuples(), strict=True):
-        c.imshow(image, cmap="gray", extent=_extent(ex), vmin=1, vmax=2 + 0.5 * p.flux)
-        c.set(xlim=(p.x - 10, p.x + 10), ylim=(p.y - 10, p.y + 10), xticks=[], yticks=[])
-        c.add_patch(plt.Circle((p.x, p.y), 2, fc="none", ec=ORANGE, lw=1.5))
-        curve = curves[curves.star == p.star]
-        y, bad = 100 * curve.flux.to_numpy(), curve.flag.to_numpy()
-        a.errorbar(hours[~bad], y[~bad], 100 * p.scatter, fmt="o", ms=3, lw=0.6, c=BLUE)
-        a.plot(hours[bad], y[bad], "x", ms=5, c=ORANGE)
-        a.axhline(100, c="k", lw=0.6)
-        a.axhline(100 - 500 * p.scatter, c="k", lw=1, ls="--")
-        if p.Index == picks.index[0]:
-            handles = [
-                a.errorbar(
-                    [],
-                    [],
-                    [],
-                    fmt="o",
-                    ms=3,
-                    lw=0.6,
-                    c=BLUE,
-                    label="Used (error bar: measured scatter)",
-                ),
-                *a.plot(
-                    [],
-                    [],
-                    "x",
-                    ms=5,
-                    c=ORANGE,
-                    label="Not used: over 5% of the light on bad pixels",
-                ),
-                *a.plot([], [], "k-", lw=0.6, label="Median"),
-                *a.plot([], [], "k--", lw=1, label="5 × scatter below the median"),
-            ]
-        margin = 25 * p.scatter
-        lower = min(100 - 650 * p.scatter, np.nanmin(y) - margin)
-        upper = max(100 + 500 * p.scatter, np.nanmax(y) + margin)
-        a.set_ylim(lower, upper)
-        kind = ", blended" if p.blended else ""
-        a.set_title(
-            f"Star {p.star}, F146 {p.mag:.2f}{kind}  |  {100 * p.scatter:.1f}% scatter  |  "
-            f"neighbors {p.neighbor_light:.1f} × the star's light",
-            loc="left",
-            fontsize=11,
+    row = 0
+    for title, group, color, circle in groups:
+        heading = fig.add_subplot(grid[row, :])
+        heading.set_axis_off()
+        if row:
+            heading.plot([0, 1], [0.93, 0.93], transform=heading.transAxes, c="0.55", lw=0.8)
+        heading.text(
+            0.01, 0.33, title, transform=heading.transAxes, color=color, fontsize=13, weight="bold"
         )
-    axes[-1, 1].set_xlabel("Hours since the first exposure began (UTC)")
+        for p in group.itertuples():
+            row += 1
+            c, a = (fig.add_subplot(grid[row, col]) for col in range(2))
+            c.imshow(image, cmap="gray", extent=_extent(ex), vmin=1, vmax=2 + 0.5 * p.flux)
+            c.set(xlim=(p.x - 10, p.x + 10), ylim=(p.y - 10, p.y + 10), xticks=[], yticks=[])
+            c.add_patch(plt.Circle((p.x, p.y), 2, fc="none", ec=circle, lw=1.5))
+            curve = curves[curves.star == p.star]
+            y, bad = 100 * curve.flux.to_numpy(), curve.flag.to_numpy()
+            a.errorbar(hours[~bad], y[~bad], 100 * p.scatter, fmt="o", ms=3, lw=0.6, c=color)
+            a.plot(hours[bad], y[bad], "x", ms=5, c=ORANGE)
+            a.axhline(100, c="k", lw=0.6)
+            a.axhline(100 - 500 * p.scatter, c="k", lw=1, ls="--")
+            margin = 25 * p.scatter
+            lower = min(100 - 650 * p.scatter, np.nanmin(y) - margin)
+            upper = max(100 + 500 * p.scatter, np.nanmax(y) + margin)
+            a.set_ylim(lower, upper)
+            a.set_title(
+                f"Star {p.star}, F146 {p.mag:.2f}  |  {100 * p.scatter:.1f}% scatter  |  "
+                f"neighbors {p.neighbor_light:.1f} × the star's light",
+                loc="left",
+                fontsize=11,
+            )
+            if row < len(heights) - 1:
+                a.tick_params(labelbottom=False)
+            else:
+                a.set_xlabel("Hours since the first exposure began (UTC)")
+        row += 1
+    handles = [
+        a.errorbar(
+            [],
+            [],
+            [],
+            fmt="o",
+            ms=3,
+            lw=0.6,
+            c="0.35",
+            label="Used (error bar: measured scatter)",
+        ),
+        *a.plot([], [], "x", ms=5, c=ORANGE, label="Not used: over 5% of the light on bad pixels"),
+        *a.plot([], [], "k-", lw=0.6, label="Median"),
+        *a.plot([], [], "k--", lw=1, label="5 × scatter below the median"),
+    ]
     fig.supylabel("Brightness (% of median)")
     fig.legend(handles=handles, loc="outside upper center", ncols=4, frameon=False)
     rp.save(fig, "8_white_dwarf_like_light_curves")

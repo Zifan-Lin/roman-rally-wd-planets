@@ -44,19 +44,19 @@ filenames already in use retain their original names across the notebook's secti
 
 [Open Finding the Faint Stars That Roman's Catalogs Miss](find_faint_stars.ipynb).
 The notebook stacks the 216 LMC exposures, subtracts the halos and diffraction spikes of
-saturated stars, and searches below the single-exposure catalog limit. It measures light
-curves for a 70-day bulge transit recovery experiment. The experimental search misses one
-of the seven sample stars and falls short of the faint-star recovery targets.
+saturated and bright off-image stars, and searches below the single-exposure catalog limit.
+Light curves from seven LMC sample stars supply the noise for a 70-day simulated bulge
+transit survey. The figures show which planets the season search recovers.
 
 The magnitude panels show the Lin & Daylan (2026) sample through its limit of
 $J_{\mathrm{AB}} = 25.9$. The table's percentages refer to that sample. The color ranges
 come from a separate calculation using model spectra and dust.
 
 Run the cells in order from this folder. Use the medium Nexus server for a rebuild.
-The medium server has 8 CPUs and 64 GB of RAM and can use 8 workers. The small server
-has 2 CPUs and 16 GB of RAM and can use 2 workers. The notebook uses up to 8 workers,
-with at most one per available CPU and one per 4 GiB of usable RAM, with a minimum of one worker. Set
-`faint_stars.WORKERS = 2` in the setup cell to cap the worker count at two.
+On a laptop, allow about 9 minutes of processing with the cached archive inputs and
+color stacks in place. Calculations use up to eight worker processes, with one per available
+CPU and one per 4 GiB of usable RAM, and a minimum of one. Set `faint_stars.WORKERS = 2` in
+the setup cell to cap that count at two. Catalog and color cutout reads use eight threads.
 Each step reuses a matching cache. Color-stack downloads resume from completed cutouts.
 
 The Gaia comparison uses `lmc_gaia_dr4.csv`, with astrometry and photometry from Gaia DR4
@@ -68,9 +68,10 @@ The notebook stores these results in `cache/`.
 - `lmc_catalog_depth.npz` contains the three catalog histograms.
 - `lmc_stack.npz`, `lmc_stars.npz` and `lmc_injected.npz` contain the F146 stack, detections and injected-star tests.
 - `lmc_F087.npz` and `lmc_F062.npz` contain the color stacks. Interrupted downloads resume from completed cutouts, which are removed after stacking.
-- `lmc_F087_flux.npz` and `lmc_F062_flux.npz` contain color measurements for the revised search. The corresponding files ending in `_before_flux.npz` contain measurements for the first pass.
+- `lmc_F087_flux.npz` and `lmc_F062_flux.npz` contain color measurements with halos subtracted. The corresponding files ending in `_before_flux.npz` contain measurements with halos left in.
 - `lmc_light_curves.npz` contains the F146 measurements.
 - `white_dwarf_like_light_curves.csv` holds the seven normalized light curves with BJD_TDB times and flags.
-- `lmc_planets.npz` contains the planet recovery trials.
+- `lmc_planets.npz` contains the planet recovery trials and trial numbers used to recreate the light curves.
+- `lmc_planet_examples.npz` contains the three illustrative seasons and their best fits.
 
-The notebook saves ten figures under `figures/`.
+The notebook saves twelve figures under `figures/`.

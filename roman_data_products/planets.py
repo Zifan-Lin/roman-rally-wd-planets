@@ -1,6 +1,7 @@
 """Inject transiting planets into season-long light curves and search for them."""
 
 from hashlib import sha256
+from itertools import pairwise
 
 import faint_stars as fs
 import matplotlib.pyplot as plt
@@ -243,7 +244,7 @@ def plot_folded(ax, flux, lost, period, start):
     ax.plot(phase[in_transit], flux[in_transit], "o", ms=3.5, c="#f47230")
     edges = np.arange(-FOLD_WINDOW, FOLD_WINDOW + FOLD_BIN, FOLD_BIN)
     centers, means, errors = [], [], []
-    for lo, hi in zip(edges[:-1], edges[1:], strict=True):
+    for lo, hi in pairwise(edges):
         values = flux[(phase >= lo) & (phase < hi)]
         if not values.size:
             continue
