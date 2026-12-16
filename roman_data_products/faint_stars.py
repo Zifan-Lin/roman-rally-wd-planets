@@ -1328,6 +1328,7 @@ def recovery_table(field, ex, found, injected, stars, bins):
     for lo, hi in bins:
         s = outside_bright_areas(stars) & stars.mag.between(lo, hi)
         q = ~injected.bright_area & injected.mag.between(lo, hi)
+        checked, seen = color_check(stars[s], FIELDS[field]["color_bands"])
         rows.append(
             (
                 f"{lo:g}–{hi:g}",
@@ -1335,7 +1336,8 @@ def recovery_table(field, ex, found, injected, stars, bins):
                 int(s.sum()),
                 int((outside & cat.mag.between(lo, hi)).sum()),
                 100 * stars.twice[s].mean(),
-                percent_seen(stars[s], FIELDS[field]["color_bands"]),
+                100 * checked.mean() if len(checked) else np.nan,
+                100 * seen[checked].mean() if checked.any() else np.nan,
             )
         )
     return pd.DataFrame(
@@ -1346,6 +1348,7 @@ def recovery_table(field, ex, found, injected, stars, bins):
             "Our stars",
             "In Roman's catalog",
             "Found in both halves (%)",
+            "Could be checked (%)",
             "Seen in another filter (%)",
         ),
     )
@@ -1589,7 +1592,6 @@ def plot_finding_stars(field, ex, st, found, stars):
             fc="none",
             ec=GREEN,
             lw=1.5,
-            label="Also in Roman's catalog",
         )
         s = ok & ~stars.in_catalog
         ax[r, 1].scatter(stars.x[s], stars.y[s], s=30, fc="none", ec=ORANGE, lw=1.1, label="New")
@@ -1608,7 +1610,7 @@ def plot_finding_stars(field, ex, st, found, stars):
     fig.legend(
         handles=catalog_handles + search_handles,
         loc="outside upper center",
-        ncols=5,
+        ncols=4,
         frameon=False,
         fontsize=10,
     )
