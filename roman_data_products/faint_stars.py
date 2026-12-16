@@ -56,8 +56,6 @@ FIELDS = {
         rows="catalog_rows.parquet",
         psf="roman_wfi_epsf_0420.asdf",
         psf_point=4,  # grid point of the PSF file nearest the field
-        psf_mags=(18.3, 20.8),
-        ripple_mags=(17, 19.6),
         injected_mags=(21, 27),
         sky_box=60,  # stack cells
         noise_edge=20,
@@ -86,10 +84,9 @@ FIELDS = {
     "bulge": dict(
         stamps="bulge_stamps.npz",
         rows="bulge_rows.parquet",
+        observation_date="2026-09-29",  # reference rows have no exposure times
         psf="roman_wfi_epsf_0420.asdf",
         psf_point=4,
-        psf_mags=(16.8, 18.8),
-        ripple_mags=(15.5, 17.6),
         injected_mags=(18, 25),
         sky_box=60,
         noise_edge=20,
@@ -98,13 +95,18 @@ FIELDS = {
     ),
 }
 LIMITS = (50, 20, 10, 7, 5, 5)  # detection limits of the successive rounds, in sigma
-ANGLES = 2880  # rays around each saturated star
+ANGLES = 2880  # rays around each halo source
 RAY = 12  # half-length of the running median along a ray (px)
 SPIKE_LIMIT = 1.5  # mean strength of a spike along 50 px, in units of the ray-to-ray scatter
-HALO_FLOOR = 0.1  # DN/s per stack cell: where a halo ends
+HALO_FLOOR = 0.7  # in units of the residual stack scatter
 GLARE_ERROR = 0.05  # error of the halo and spike model, as a share of its light
 RIPPLE = np.arange(1, 8.01, 0.5)  # distances (px) at which the PSF error is measured
-GLARE_LIMIT = 10  # DN/s per stack cell: brighter halo and spike light is not searched
+GLARE_LIMIT = 70  # in units of the residual stack scatter
+OFF_IMAGE = (130, 17.5, 2)  # maximum distance (px), Gaia G limit, inner radius (px)
+SIGNED_RADII = (5, 100)
+POINT_LIMITS = (0.5, 0.4, 0.3)
+POINT_LOSS = 0.03
+POINT_BINS = tuple(range(21, 27))
 GRID = np.arange(-45, 45.01, 0.5)
 VARIANCE = 0.033  # (DN/s)^2 of photon noise per DN/s, from the err arrays
 BOX = 420  # pixels cut from each color exposure: the field, rotated by about 12 degrees
@@ -219,6 +221,12 @@ def load_exposures(field):
         tuple(rows.dropna(subset=["x_psf", "y_psf", "ra_psf", "dec_psf"]).groupby("stem"))
     )
     middle = len(stems) // 2
+    date = (
+        groups[stems[middle]].start_time.iloc[0]
+        if "start_time" in rows
+        else f.get("observation_date")
+    )
+    epoch = Time(date, scale="utc").jyear if date is not None else None
     ra, dec = groups[stems[middle]][["ra_psf", "dec_psf"]].median()
 
     def plane(i):
@@ -257,6 +265,7 @@ def load_exposures(field):
         catalog=catalog.reset_index(drop=True),
         sky_origin=(ra, dec),
         reference_plane=ref,
+        epoch=epoch,
         input_keys=(_file_key(f["stamps"]), _file_key(f["rows"])),
     )
 
@@ -312,21 +321,31 @@ def cells(v):
     return (v + 0.5) * 2 - 0.5
 
 
+def psf_half_width(flux):
+    return np.where(flux > 2000, 44, np.where(flux > 200, 24, 12))
+
+
+def psf_pixels(cx, cy, h, n, s):
+    o = np.arange(-h * s, h * s + 1)
+    i, j = int(round(cx)) + o, int(round(cy)) + o
+    return i[(i >= 0) & (i < n)], j[(j >= 0) & (j < n)]
+
+
 def design(x, y, flux, n, s, psf):
     """Sparse matrix: the PSF of every star (columns) on every pixel or cell (rows)."""
-    half = np.where(flux > 2000, 44, np.where(flux > 200, 24, 12))
+    half = psf_half_width(flux)
     cx, cy = (x + 0.5) * s - 0.5, (y + 0.5) * s - 0.5
     rows, cols, vals = [], [], []
     for h in np.unique(half):
-        o = np.arange(-h * s, h * s + 1)
         for k in np.flatnonzero(half == h):
-            i, j = int(round(cx[k])) + o, int(round(cy[k])) + o
-            i, j = i[(i >= 0) & (i < n)], j[(j >= 0) & (j < n)]
+            i, j = psf_pixels(cx[k], cy[k], h, n, s)
             if len(i) and len(j):
                 v = psf((j - cy[k]) / s, (i - cx[k]) / s)
                 rows.append((j[:, None] * n + i).ravel().astype("i4"))
                 cols.append(np.full(v.size, k, dtype="i4"))
                 vals.append(v.ravel())
+    if not vals:
+        return csr_matrix((n * n, len(x)))
     return csr_matrix(
         (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n * n, len(x))
     )
@@ -383,11 +402,12 @@ def saturated_stars(empty, least=12):
     return np.array(out).reshape(-1, 3)
 
 
-def rays(image, cx, cy, r0):
+def rays(image, cx, cy, r0, rmax, start):
     """Running median along every ray from (cx, cy), in stack cells: a (radius, angle) table."""
-    radius, angle = np.arange(0, 1.45 * len(image)), np.arange(ANGLES) * 2 * np.pi / ANGLES
+    radius, angle = np.arange(rmax + 1), np.arange(ANGLES) * 2 * np.pi / ANGLES
     at = [cy + radius[:, None] * np.sin(angle), cx + radius[:, None] * np.cos(angle)]
     usable = map_coordinates(np.isnan(image).astype(float), at, order=1, cval=1) < 0.01
+    usable &= radius[:, None] >= start
     v = np.where(usable, map_coordinates(np.nan_to_num(image), at, order=1), np.nan)
     flat = np.maximum(radius, r0)[:, None] ** 2  # takes out most of the fall-off with radius
     pad = np.full((2 * RAY, len(angle)), np.nan)
@@ -399,54 +419,99 @@ def rays(image, cx, cy, r0):
     return radius, out / flat
 
 
-def saturated_light(image, holes):
-    """Halo and spikes of each saturated star, measured on the stack after removing other stars."""
+def halo_sources(holes, stars, bright_limit, off_image):
+    """The same positions and inner radii are used in every filter."""
+    bright = stars[(stars.mag < bright_limit) & ~stars.saturated]
+    return np.vstack(
+        (
+            np.c_[holes, np.zeros(len(holes), dtype=bool)],
+            np.c_[off_image, np.full(len(off_image), OFF_IMAGE[2]), np.zeros(len(off_image))],
+            np.c_[bright.x, bright.y, np.full(len(bright), SIGNED_RADII[0]), np.ones(len(bright))],
+        )
+    )
+
+
+def off_image_gaia(gaia, ex, size):
+    if gaia is None:
+        return np.empty((0, 2))
+    distance, mag, _ = OFF_IMAGE
+    positions = gaia_positions(ex, gaia)
+    xy = positions.loc[positions.phot_g_mean_mag < mag, ["x", "y"]].to_numpy()
+    edge = np.linalg.norm(xy - np.clip(xy, -0.5, size - 0.5), axis=1)
+    return xy[(edge > 0) & (edge <= distance)]
+
+
+def saturated_light(image, sources, floor):
+    """Measure extended light with rays after removing fitted stellar PSFs."""
     n = len(image)
     yy, xx = np.indices((n, n))
-    parts = [np.zeros((n, n)) for _ in holes]
+    parts = np.zeros((len(sources), n, n))
+    total = np.zeros((n, n))
+    off = ((sources[:, :2] < -0.5) | (sources[:, :2] > n / 2 - 0.5)).any(axis=1)
+    signed_sources = sources[:, 3].astype(bool)
+    kind = np.where(signed_sources, 2, off.astype(int))
+    order = np.lexsort((-sources[:, 2], kind))
     for _ in range(2):  # twice, because the halos overlap
-        for j in np.argsort(-holes[:, 2]):
-            cx, cy, r0 = cells(holes[j, 0]), cells(holes[j, 1]), 2 * holes[j, 2]
-            others = sum(p for i, p in enumerate(parts) if i != j)
-            radius, table_ = rays(image - others, cx, cy, r0)
+        for j in order:
+            x, y, inner_radius, signed = sources[j]
+            cx, cy, r0 = cells(x), cells(y), 2 * inner_radius
+            max_radius = np.hypot(max(abs(cx), abs(n - 1 - cx)), max(abs(cy), abs(n - 1 - cy)))
+            rmax = 2 * SIGNED_RADII[1] if signed else int(np.ceil(max_radius))
+            total -= parts[j]
+            start = r0 if signed or off[j] else 0
+            radius, table_ = rays(image - total, cx, cy, r0, rmax, start)
             halo = rp.quiet_nanmedian(table_, axis=1)
             spread = 1.4826 * rp.quiet_nanmedian(np.abs(table_ - halo[:, None]), axis=1)
-            end = np.flatnonzero((halo < HALO_FLOOR) & (radius > 2 * r0))
-            inner = (radius < (end[0] if len(end) else n))[:, None]
+            level = np.abs(halo) if signed else halo
+            end = np.flatnonzero((level < floor) & (radius > 2 * r0))
+            inner = (radius < (end[0] if len(end) else rmax + 1))[:, None]
             spike = table_ - halo[:, None]
-            # a spike stands out along a long stretch of its ray, not only at one radius
+            # A spike stands out along a long stretch of its ray, not only at one radius.
             with np.errstate(invalid="ignore", divide="ignore"):
+                signal = spike / spread[:, None]
+            strength = uniform_filter1d(np.nan_to_num(np.clip(signal, -3, 6)), 8 * RAY + 1, axis=0)
+            strong = strength > SPIKE_LIMIT
+            if signed:
                 strength = uniform_filter1d(
-                    np.nan_to_num(np.clip(spike / spread[:, None], -3, 6)), 8 * RAY + 1, axis=0
+                    np.nan_to_num(np.clip(-signal, -3, 6)), 8 * RAY + 1, axis=0
                 )
+                strong |= strength > SPIKE_LIMIT
             light = np.where(inner, halo[:, None], 0) + np.where(
-                inner | (strength > SPIKE_LIMIT), np.nan_to_num(spike), 0
+                inner | strong, np.nan_to_num(spike), 0
             )
+            light[radius < start] = 0
             light = np.nan_to_num(np.c_[light, light[:, :1]])
             turn = (np.arctan2(yy - cy, xx - cx) % (2 * np.pi)) / (2 * np.pi) * ANGLES
-            parts[j] = map_coordinates(
-                light, [np.hypot(yy - cy, xx - cx), turn], order=1, mode="nearest"
-            )
-    return np.maximum(sum(parts, np.zeros((n, n))), 0)
+            r = np.hypot(yy - cy, xx - cx)
+            part = map_coordinates(light, [r, turn], order=1, mode="nearest")
+            parts[j] = np.where((r >= start) & (r <= rmax), part, 0)
+            total += parts[j]
+    signed = sum(parts[j] for j in np.flatnonzero(signed_sources))
+    return np.maximum(total - signed, 0) + signed
+
+
+def halo_image(st, model, light=None):
+    """Subtract the fitted PSFs and a typical sky level before measuring rays."""
+    left = st["mean"] - model
+    usable = ~st["empty"]
+    far = usable if light is None else usable & (light == 0)
+    sky = np.median(left[far if far.any() else usable])
+    return np.where(usable, left - sky, np.nan)
 
 
 def without_stars(st, stars, psf, light=None):
-    """The stack minus the fitted stars and its typical sky level; NaN where there is no data."""
-    n, far = len(st["mean"]), ~st["empty"]
-    if light is not None:
-        far &= light == 0
+    n = len(st["mean"])
     matrix = design(stars.x.values, stars.y.values, stars.flux.values, n, 2, psf)
-    left = st["mean"] - (matrix @ stars.flux.values).reshape(n, n)
-    return np.where(st["empty"], np.nan, left - np.median(left[far]))
+    return halo_image(st, (matrix @ stars.flux.values).reshape(n, n), light)
 
 
-def psf_errors(st, stars, sky, model, light, psf, mags):
+def psf_errors(st, stars, sky, model, light, psf, mags, floor):
     """Typical error of the PSF model around bright stars, per unit flux, against distance (px)."""
     o = np.arange(-6, 7) / 2
     kernel = psf(o, o)
     left = np.where(st["empty"], 0, st["mean"] - sky - light - model)
     amplitude = convolve(left, kernel) / (kernel**2).sum()
-    bright = stars[stars.mag.between(*mags) & (stars.glare < 0.5)]
+    bright = stars[stars.mag.between(*mags) & (np.abs(stars.glare) < 5 * floor)]
     angle = np.arange(24) * np.pi / 12
     tree, rows = cKDTree(stars[["x", "y"]].values), []
     for b in bright.itertuples():
@@ -457,6 +522,8 @@ def psf_errors(st, stars, sky, model, light, psf, mags):
             d, k = tree.query(np.c_[x, y])  # put back any star fitted within 0.8 px
             row.append(v + np.where(d < 0.8, stars.flux.values[k] / b.flux, 0) * (r > 0.8))
         rows.append(row)
+    if not rows:
+        return np.zeros_like(RIPPLE)
     return np.array(
         [scatter(v) for v in np.array(rows).transpose(1, 0, 2).reshape(len(RIPPLE), -1)]
     )
@@ -583,33 +650,52 @@ def spline(values):
     return RectBivariateSpline(GRID, GRID, values)
 
 
-def stack_psf(st, psf, mags, box, holes, zp=F146_ZP):
+def isolated_stars(stars, empty):
+    """Candidates with complete cores, room for a PSF stamp and no bright close neighbor."""
+    x, y, f = stars.x.values, stars.y.values, stars.flux.values
+    tree = cKDTree(np.c_[x, y])
+    for k in np.flatnonzero(~stars.saturated):
+        i, j = int(round(cells(x[k]))), int(round(cells(y[k])))
+        if min(i, j) < 18 or max(i, j) + 18 >= len(empty):
+            continue
+        if empty[j - 8 : j + 9, i - 8 : i + 9].any():
+            continue
+        near = tree.query_ball_point((x[k], y[k]), 4)
+        if all(m == k or f[m] <= 0.1 * f[k] for m in near):
+            yield k, i, j
+
+
+def bright_magnitude(stars, empty):
+    mag = np.sort([stars.mag.iloc[k] for k, _, _ in isolated_stars(stars, empty)])
+    return mag[9] + 0.3 if len(mag) >= 10 else np.nan
+
+
+def stack_psf(st, psf, mags, box, holes, first):
     """The stack's own PSF within 5 px, from bright separated stars; Roman's model farther out."""
-    image, empty, n = st["mean"], st["empty"], len(st["mean"])
+    image, empty = st["mean"], st["empty"]
     g = np.arange(-7, 7.01, 0.5)
     yy, xx = np.meshgrid(g, g, indexing="ij")
     core = np.hypot(xx, yy) < 3
-    for _ in range(2):
-        stars, sky, model = search(st, psf, box, holes, limits=(50, 20))
-        u = np.where(empty, np.nan, image - sky)
+    stars, sky, model = first
+    for pass_ in range(2):
+        if pass_:
+            stars, sky, model = search(st, psf, box, holes, limits=(50, 20))
+        u = np.where(empty, np.nan, image - sky - model)
         x, y, f = stars.x.values, stars.y.values, stars.flux.values
-        tree, ref, cut = cKDTree(np.c_[x, y]), psf(g, g)[core].sum(), []
-        for k in np.flatnonzero(pd.Series(magnitude(f, zp)).between(*mags) & ~stars.saturated):
+        ref, cut = psf(g, g)[core].sum(), []
+        for k, i, j in isolated_stars(stars, empty):
+            if not mags[0] <= stars.mag.iloc[k] <= mags[1]:
+                continue
             cx, cy = cells(x[k]), cells(y[k])
-            i0, j0 = int(round(cx)) - 18, int(round(cy)) - 18
-            if i0 < 0 or j0 < 0 or i0 + 37 > n or j0 + 37 > n:
-                continue
-            near = [j for j in tree.query_ball_point((x[k], y[k]), 4) if j != k]
-            if any(f[j] > 0.1 * f[k] for j in near):
-                continue
+            i0, j0 = i - 18, j - 18
             q = np.s_[j0 : j0 + 37, i0 : i0 + 37]
             own = f[k] * psf((np.arange(j0, j0 + 37) - cy) / 2, (np.arange(i0, i0 + 37) - cx) / 2)
-            c = u[q] - (model[q] - own)
-            if np.isnan(c[10:27, 10:27]).any():
-                continue
+            c = u[q] + own
             v = map_coordinates(np.nan_to_num(c), [yy * 2 + cy - j0, xx * 2 + cx - i0], order=3)
             cut.append(v / v[core].sum() * ref)
         z = psf(GRID, GRID)
+        if not cut:
+            return z, 0
         a = np.searchsorted(GRID, -7)
         q = np.s_[a : a + len(g), a : a + len(g)]
         w = np.clip((6 - np.hypot(yy, xx)) / 1.5, 0, 1)
@@ -620,13 +706,47 @@ def stack_psf(st, psf, mags, box, holes, zp=F146_ZP):
     return z, len(cut)
 
 
-def bright_areas(light, holes):
-    """Area we do not search: saturated centers and the brightest part of the halos and spikes."""
+def residual_scatter(st, sky, model, light=0):
+    return scatter((st["mean"] - sky - model - light)[~st["empty"]])
+
+
+def bright_areas(light, holes, limit):
+    """Area excluded from counts: saturated centers and the brightest halos and spikes."""
     yy, xx = np.indices(light.shape)
-    out = light > GLARE_LIMIT
+    out = light > limit
     for a, b, r in holes:
         out |= np.hypot((xx + 0.5) / 2 - 0.5 - a, (yy + 0.5) / 2 - 0.5 - b) < r + 3
     return out
+
+
+def point_contrast(st, stars, sky, light, psf):
+    """Contrast of a source over its 2–3 px ring, in units of its own PSF contrast."""
+    image = np.where(st["empty"], np.nan, st["mean"] - sky - light)
+    n = len(image)
+    cx, cy, f = cells(stars.x.values), cells(stars.y.values), stars.flux.values
+    order = np.argsort(-f)
+    half = psf_half_width(f)
+    ratio = np.full(len(f), np.nan)
+    brighter = 0
+    for k in order:
+        while brighter < len(order) and f[order[brighter]] > 2 * f[k]:
+            j = order[brighter]
+            x, y = psf_pixels(cx[j], cy[j], half[j], n, 2)
+            image[np.ix_(y, x)] -= f[j] * psf((y - cy[j]) / 2, (x - cx[j]) / 2)
+            brighter += 1
+        x, y = psf_pixels(cx[k], cy[k], 3, n, 2)
+        dx, dy = (x - cx[k]) / 2, (y - cy[k]) / 2
+        patch = image[np.ix_(y, x)]
+        ring = (np.hypot(dy[:, None], dx) >= 2) & (np.hypot(dy[:, None], dx) <= 3)
+        ring &= np.isfinite(patch)
+        if not ring.any() or f[k] <= 0:
+            continue
+        at = [[cy[k] - y[0]], [cx[k] - x[0]]]
+        center = map_coordinates(patch, at, order=1, cval=np.nan)[0]
+        model = psf(dy, dx)
+        prediction = map_coordinates(model, at, order=1)[0] - np.median(model[ring])
+        ratio[k] = (center - np.median(patch[ring])) / (f[k] * prediction)
+    return ratio
 
 
 def inside(mask, x, y):
@@ -635,35 +755,46 @@ def inside(mask, x, y):
     return mask[j, i]
 
 
-def find_stars(field, ex, st):
+def find_stars(field, ex, st, gaia=None, *, point_limit=POINT_LIMITS[0]):
     f = FIELDS[field]
+    off_image = off_image_gaia(gaia, ex, len(st["mean"]) / 2)
     key = dict(
-        step="stars-v2",
+        step="stars-v5",
         stack=str(st["settings"]),
         model=_file_key(f["psf"]),
         psf_point=f["psf_point"],
-        psf_mags=f["psf_mags"],
-        ripple_mags=f["ripple_mags"],
         sky_box=f["sky_box"],
         limits=LIMITS,
         glare=(RAY, ANGLES, SPIKE_LIMIT, HALO_FLOOR, GLARE_ERROR, GLARE_LIMIT),
+        off_image=(OFF_IMAGE, off_image.tolist()),
+        signed_radii=SIGNED_RADII,
         ripple=RIPPLE.tolist(),
         zp=F146_ZP,
     )
 
     def build():
         holes = saturated_stars(st["empty"])
-        psf, n_psf = stack_psf(st, roman_model(field)[1], f["psf_mags"], f["sky_box"], holes)
-        psf_, box = spline(psf), f["sky_box"]
-        before = search(st, psf_, box, holes)[0]  # empirical core and Roman PSF wings
-        stars, light, ripple = before[(before.mag < 21) & ~before.saturated], None, None
+        native = roman_model(field)[1]
+        box = f["sky_box"]
+        first = search(st, native, box, holes, limits=(50, 20))
+        b = bright_magnitude(first[0], st["empty"])
+        psf, n_psf = stack_psf(st, native, (b, b + 2.5), box, holes, first)
+        psf_ = spline(psf)
+        before, sky, model = search(st, psf_, box, holes)
+        sources = halo_sources(holes, before, b, off_image)
+        stars = before[(before.mag < 21) & ~before.saturated]
+        light, ripple = None, None
         for _ in range(2):  # measure the halos, search, then repeat with the new stars removed
-            light = saturated_light(without_stars(st, stars, psf_, light), holes)
+            floor = HALO_FLOOR * residual_scatter(st, sky, model, 0 if light is None else light)
+            light = saturated_light(without_stars(st, stars, psf_, light), sources, floor)
             stars, sky, model = search(st, psf_, box, holes, light=light, ripple=ripple)
-            ripple = psf_errors(st, stars, sky, model, light, psf_, f["ripple_mags"])
+            floor = HALO_FLOOR * residual_scatter(st, sky, model, light)
+            ripple = psf_errors(st, stars, sky, model, light, psf_, (b - 1.3, b + 1.3), floor)
         stars, sky, model = search(st, psf_, box, holes, light=light, ripple=ripple)
-        bright = bright_areas(light, holes)
+        left = residual_scatter(st, sky, model, light)
+        bright = bright_areas(light, holes, GLARE_LIMIT * left)
         stars["bright_area"] = inside(bright, stars.x, stars.y)
+        stars["point_contrast"] = point_contrast(st, stars, sky, light, psf_)
         d, _ = cKDTree(ex["catalog"][["x", "y"]].values).query(stars[["x", "y"]].values)
         stars["in_catalog"] = d < 1
         out = {f"star_{c}": stars[c].values for c in stars}
@@ -671,10 +802,14 @@ def find_stars(field, ex, st):
         return dict(
             psf=psf,
             n_psf=n_psf,
+            bright_magnitude=b,
+            residual_scatter=left,
+            halo_floor=HALO_FLOOR * left,
             sky=sky,
             model=model + light,
             bright=bright,
             holes=holes,
+            halo_sources=sources,
             light=light,
             ripple=ripple,
             **out,
@@ -682,8 +817,14 @@ def find_stars(field, ex, st):
 
     d = cached(f"{field}_stars", key, build)
     stars = table({k[5:]: v for k, v in d.items() if k.startswith("star_")})
+    stars["point_like"] = is_point_like(stars.point_contrast, point_limit)
     stars.attrs["settings"] = str(d["settings"])
+    stars.attrs["point_limit"] = point_limit
     return stars, d
+
+
+def is_point_like(contrast, limit):
+    return np.isfinite(contrast) & (contrast >= limit)
 
 
 # ---------------------------------------------------------------- worker processes
@@ -726,7 +867,7 @@ def _trial(task):
                 strict=True,
             )
         )
-        return search(st, spline(psf), box, holes, light=light, ripple=ripple)[0][["x", "y", "mag"]]
+        return trial_search(st, psf, box, holes, light, ripple)[["x", "y", "point_contrast"]]
     rng = np.random.default_rng(seed)
     g = np.arange(22, size - 21, 20)
     x, y = (v.ravel() + rng.uniform(-6, 6, v.size) for v in np.meshgrid(g, g))
@@ -744,20 +885,42 @@ def _trial(task):
             )
             err[i][z] = np.sqrt(err[i][z] ** 2 + s * VARIANCE)
     st = dict(zip(("mean", "error", "empty"), stack(sci, err, bad, maps, size), strict=True))
-    stars = search(st, spline(psf), box, holes, light=light, ripple=ripple)[0]
-    d, j = cKDTree(stars[["x", "y"]].values).query(np.c_[x, y])
-    return pd.DataFrame(dict(x=x, y=y, mag=mag, found_mag=stars.mag.values[j], distance=d))
+    stars = trial_search(st, psf, box, holes, light, ripple)
+    xy = np.c_[x, y]
+    d, fitted = injection_match(stars, xy)
+    out = dict(x=x, y=y, mag=mag, found_mag=fitted, distance=d)
+    for limit in POINT_LIMITS:
+        d, fitted = injection_match(stars[is_point_like(stars.point_contrast, limit)], xy)
+        out[f"distance_{limit}"] = d
+        out[f"found_mag_{limit}"] = fitted
+        out[f"found_{limit}"] = (d < 0.75) & (np.abs(fitted - mag) < 0.5)
+    return pd.DataFrame(out)
 
 
-def completeness(field, ex, found, trials=4):
+def trial_search(st, psf, box, holes, light, ripple):
+    psf = spline(psf)
+    stars, sky, _ = search(st, psf, box, holes, light=light, ripple=ripple)
+    stars["point_contrast"] = point_contrast(st, stars, sky, light, psf)
+    return stars
+
+
+def injection_match(stars, xy):
+    if stars.empty:
+        return np.full(len(xy), np.inf), np.full(len(xy), np.nan)
+    d, j = cKDTree(stars[["x", "y"]].values).query(xy)
+    return d, stars.mag.values[j]
+
+
+def completeness(field, ex, found, trials=4, *, point_limit=POINT_LIMITS[0]):
     """Repeat the search with injected stars and again on each half of the exposures."""
     f = FIELDS[field]
     key = dict(
-        step="injections-v2",
+        step="injections-v3",
         stars=str(found["settings"]),
         trials=trials,
         injected_mags=f["injected_mags"],
         variance=VARIANCE,
+        point_limits=POINT_LIMITS,
     )
 
     def build():
@@ -776,21 +939,27 @@ def completeness(field, ex, found, trials=4):
         even, odd, *injected = run_parallel(field, _trial, tasks)
         injected = pd.concat(injected)
         xy = np.c_[found["star_x"], found["star_y"]]
-        twice = np.all(
-            [cKDTree(h[["x", "y"]].values).query(xy)[0] < 0.75 for h in (even, odd)], axis=0
-        )
-        return dict(twice=twice, **{f"injected_{c}": injected[c].values for c in injected})
+        twice = {}
+        for limit in POINT_LIMITS:
+            halves = [h[is_point_like(h.point_contrast, limit)] for h in (even, odd)]
+            twice[f"twice_{limit}"] = np.all(
+                [cKDTree(h[["x", "y"]].values).query(xy)[0] < 0.75 for h in halves], axis=0
+            )
+        return dict(**twice, **{f"injected_{c}": injected[c].values for c in injected})
 
     d = cached(f"{field}_injected", key, build)
     injected = table({k[9:]: v for k, v in d.items() if k.startswith("injected_")})
-    injected["found"] = (injected.distance < 0.75) & (
+    injected["found_unfiltered"] = (injected.distance < 0.75) & (
         (injected.found_mag - injected.mag).abs() < 0.5
     )
+    injected["found"] = injected[f"found_{point_limit}"]
+    injected["found_mag"] = injected[f"found_mag_{point_limit}"]
+    injected["distance"] = injected[f"distance_{point_limit}"]
     injected["bright_area"] = inside(found["bright"], injected.x, injected.y)
-    return injected, d["twice"]
+    return injected, d[f"twice_{point_limit}"]
 
 
-# ---------------------------------------------------------------- colors
+# ---------------------------------------------------------------- color images
 _FULL_IMAGE_READS = BoundedSemaphore(2)
 
 
@@ -935,23 +1104,40 @@ def color_image(fs, field, band, ex, exposures):
     return result
 
 
-def add_color(field, band, st, stars, name="flux"):
-    """Flux of every F146 star in another band, at its fixed F146 position."""
-    key = dict(step="color-flux-v2", stack=str(st["settings"]), stars=stars.attrs["settings"])
+def add_color(field, band, st, stars, found, name="flux", *, reference=None):
+    """Fit all F146 stars in the color stack and record the halo light at their positions."""
+    key = dict(
+        step="color-flux-v4",
+        stack=str(st["settings"]),
+        stars=stars.attrs["settings"],
+        halos=str(found["settings"]),
+        point_limit=stars.attrs.get("point_limit"),
+        reference=None if reference is None else str(reference["settings"]),
+    )
     box = FIELDS[field]["sky_box"]
 
     def build():
-        psf, _ = stack_psf(st, roman_model(field)[1], (19, 21.5), box, saturated_stars(st["empty"]))
-        n, light, model, f = len(st["mean"]), 0, 0, None
-        sky, holes = sky_map(st["mean"], st["empty"], box), saturated_stars(st["empty"])
-        matrix = design(stars.x.values, stars.y.values, stars.flux.values, n, 2, spline(psf))
+        n, model, f = len(st["mean"]), 0, None
+        if reference is None:
+            native = roman_model(field)[1]
+            holes = saturated_stars(st["empty"])
+            first = search(st, native, box, holes, limits=(50, 20))
+            b = bright_magnitude(first[0], st["empty"])
+            psf_grid, _ = stack_psf(st, native, (b, b + 2.5), box, holes, first)
+            light = np.zeros_like(st["mean"])
+        else:
+            # The same color image supplies the halo check for both F146 source lists.
+            psf_grid, light = reference["psf"], reference["light"]
+        sky = sky_map(st["mean"] - light, st["empty"], box)
+        psf = spline(psf_grid)
+        matrix = design(stars.x.values, stars.y.values, stars.flux.values, n, 2, psf)
         for k in range(6):
-            if k in (2, 4) and len(holes):
-                s = stars.assign(flux=f)
-                s = s[(s.mag < 21) | (k == 4)]
-                light = saturated_light(without_stars(st, s, spline(psf)), holes)
+            crowd = residual_scatter(st, sky, model, light)
+            if reference is None and k in (2, 4):
+                left = halo_image(st, model)
+                light = saturated_light(left, found["halo_sources"], HALO_FLOOR * crowd)
+                crowd = residual_scatter(st, sky, model, light)
             image, error = st["mean"] - light, np.hypot(st["error"], GLARE_ERROR * light)
-            crowd = scatter((image - sky - model)[~st["empty"]])
             f, model, e = fit_fluxes(matrix, image - sky, error, st["empty"], f, crowd)
             sky = sky_map(image - model, st["empty"], box)
         d, j = cKDTree(stars[["x", "y"]].values).query(st["stars"][:, :2])
@@ -959,14 +1145,25 @@ def add_color(field, band, st, stars, name="flux"):
             (d < 0.5)
             & (f[j] > 50)
             & (stars.own_light.values[j] > 0.9)
-            & ~stars.bright_area.values[j]
+            & outside_bright_areas(stars).to_numpy()[j]
         )
         njy = np.median(st["stars"][ok, 2] / f[j][ok])  # nJy per DN/s, from Roman's catalog
+        i, j = [np.clip(np.round(cells(stars[c])).astype(int), 0, n - 1) for c in ("x", "y")]
+        floor = (
+            HALO_FLOOR * residual_scatter(st, sky, model, light)
+            if reference is None
+            else reference["halo_floor"]
+        )
+        halo_maps = dict(psf=psf_grid, light=light) if reference is None else {}
         return dict(
             mag=31.4 - 2.5 * np.log10(np.where(f > 0, f * njy, np.nan)),
             snr=f / e,
+            halo=light[j, i],
+            halo_floor=floor,
+            checked=(light[j, i] < floor) & ~st["empty"][j, i],
             njy=njy,
             n=ok.sum(),
+            **halo_maps,
         )
 
     return cached(f"{field}_{band}_{name}", key, build)
@@ -1045,7 +1242,7 @@ def noise(field, ex, stars, lc):
     stars["nearest"] = cKDTree(stars[["x", "y"]].values).query(stars[["x", "y"]].values, k=2)[0][
         :, 1
     ]
-    stars["clean"] = ~stars.bright_area & ~stars.saturated & (ref > 0)
+    stars["clean"] = outside_bright_areas(stars) & (ref > 0)
     size = ex["sci"].shape[-1]
     edge = FIELDS[field]["noise_edge"]
     stars["clean"] &= stars.x.between(edge, size - edge) & stars.y.between(edge, size - edge)
@@ -1055,16 +1252,16 @@ def noise(field, ex, stars, lc):
 def white_dwarf_like(field, stars, predicted, predicted_colors):
     """Pick stars using model colors and compare their magnitudes to the simulated sample."""
     p = predicted_colors.set_index("f146_low").reindex(np.floor(stars.mag * 4) / 4)
-    ok = stars.clean & stars.twice & (stars.usable > 0.8) & (stars.glare < 0.1)
+    ok = stars.clean & stars.twice & (stars.usable > 0.8)
     for band in FIELDS[field]["color_bands"]:
-        ok &= stars[f"snr_{band}"] > 5
+        ok &= stars[f"checked_{band}"] & (stars[f"snr_{band}"] > 5)
         c, low = (stars[band] - stars.mag).values, f"{band.lower()}_minus_f146_p"
         ok &= (c > p[low + "5"].values) & (c < p[low + "95"].values)
     dx, dy = _reference_stamp_offset(field)
     picks = []
     for x, y, blended in FIELDS[field]["picks"]:
         x, y = x + dx, y + dy
-        d = np.hypot(stars.x - x, stars.y - y)
+        d = np.hypot(stars.x - x, stars.y - y).where(outside_bright_areas(stars))
         if not d.min() <= 0.7:
             raise ValueError(
                 f"No star within 0.7 px of the {field} sample star at ({x:.1f}, {y:.1f}) "
@@ -1083,7 +1280,7 @@ def white_dwarf_like(field, stars, predicted, predicted_colors):
 
 # ---------------------------------------------------------------- tables and light-curve export
 def outside_bright_areas(stars):
-    return ~stars.bright_area & ~stars.saturated
+    return ~stars.bright_area & ~stars.saturated & stars.point_like
 
 
 def clear_stars(stars):
@@ -1094,24 +1291,26 @@ def catalog_comparison(ex, stars, found):
     """Count sources and compare magnitudes for separated matches in the same footprint."""
     cat = ex["catalog"]
     outside = ~inside(found["bright"], cat.x, cat.y)
-    d, j = cKDTree(stars[["x", "y"]].values).query(cat[["x", "y"]].values)
+    counted = stars[outside_bright_areas(stars)]
+    d, j = cKDTree(counted[["x", "y"]].values).query(cat[["x", "y"]].values)
     iso = (
         (d < 0.5)
-        & (stars.glare.values[j] < 0.1)
-        & (stars.own_light.values[j] > 0.97)
-        & ~stars.bright_area.values[j]
+        & (np.abs(counted.glare.values[j]) < found["halo_floor"])
+        & (counted.own_light.values[j] > 0.97)
+        & outside
     )
-    dm = stars.mag.values[j] - cat.mag.values
+    dm = counted.mag.values[j] - cat.mag.values
     offsets = {}
     for m in range(16, 23):
         selected = iso & cat.mag.between(m, m + 1)
         if selected.sum() > 4:
             offsets[m] = (np.median(dm[selected]), scatter(dm[selected]))
     return dict(
-        stars=len(stars),
-        outside=int(outside_bright_areas(stars).sum()),
+        stars=int(stars.point_like.sum()),
+        outside=len(counted),
         catalog=len(cat),
         outside_catalog=int(outside.sum()),
+        matched_catalog=int((outside & (d < 1)).sum()),
         offsets=offsets,
     )
 
@@ -1130,7 +1329,7 @@ def recovery_table(field, ex, found, injected, stars, bins):
                 int(s.sum()),
                 int((outside & cat.mag.between(lo, hi)).sum()),
                 100 * stars.twice[s].mean(),
-                100 * confirmed(stars[s], FIELDS[field]["color_bands"]).mean(),
+                percent_seen(stars[s], FIELDS[field]["color_bands"]),
             )
         )
     return pd.DataFrame(
@@ -1382,13 +1581,21 @@ def before_list(found):
     d = table({k[7:]: v for k, v in found.items() if k.startswith("before_")})
     d = d[~d.saturated].reset_index(drop=True)
     d["bright_area"] = False
+    d["point_like"] = True
     d.attrs["settings"] = str(found["settings"]) + " before"
     return d
 
 
-def confirmed(stars, bands):
-    """Detected at 4 sigma in at least one other filter, at the same position."""
-    return np.any([stars[f"snr_{b}"] > 4 for b in bands], axis=0)
+def color_check(stars, bands):
+    """Return which stars could be checked and which were seen at 4 sigma."""
+    checked = np.array([stars[f"checked_{b}"] for b in bands])
+    seen = np.array([stars[f"snr_{b}"] > 4 for b in bands])
+    return checked.any(axis=0), (checked & seen).any(axis=0)
+
+
+def percent_seen(stars, bands):
+    checked, seen = color_check(stars, bands)
+    return 100 * seen[checked].mean() if checked.any() else np.nan
 
 
 def spike_table(field, lists):
@@ -1398,7 +1605,7 @@ def spike_table(field, lists):
     x0, y0 = x0 + dx0, y0 + dy0
     rows = []
     for name, s in lists:
-        s = s[s.mag.between(24, 26) & ~s.bright_area]
+        s = s[s.mag.between(24, 26) & outside_bright_areas(s)]
         dx, dy = s.x - x0, s.y - y0
         r, turn = np.hypot(dx, dy), np.degrees(np.arctan2(dy, dx))
         on, side = np.zeros(len(s), bool), np.zeros(len(s), bool)
@@ -1406,14 +1613,14 @@ def spike_table(field, lists):
             off = np.abs(np.sin(np.radians(turn - a))) * r
             near = (r > 150) & (np.abs(turn - a) < 10)
             on, side = on | (near & (off < 1.2)), side | (near & (off > 4) & (off < 14))
-        seen = confirmed(s, FIELDS[field]["color_bands"])
+        bands = FIELDS[field]["color_bands"]
         rows.append(
             (
                 name,
                 on.sum(),
                 round(side.sum() * 0.12),
-                100 * seen[on].mean(),
-                100 * seen[side].mean(),
+                percent_seen(s[on], bands),
+                percent_seen(s[side], bands),
             )
         )
     return pd.DataFrame(
@@ -1428,9 +1635,11 @@ def spike_table(field, lists):
     )
 
 
-def match_gaia(ex, stars, gaia):
-    """Gaia DR4 sources matched to our stars within 0.7 px, at the epoch of the Roman images."""
-    (ra, dec), years = ex["sky_origin"], 2026.88 - 2017.5
+def gaia_positions(ex, gaia):
+    """Propagate Gaia DR4 coordinates to the middle Roman exposure."""
+    if ex["epoch"] is None:
+        raise ValueError("An exposure date is required to propagate Gaia positions.")
+    (ra, dec), years = ex["sky_origin"], ex["epoch"] - 2017.5
     pm = gaia[["pmra", "pmdec"]].fillna(gaia[["pmra", "pmdec"]].median()).to_numpy() * years / 1000
     sky = np.c_[
         np.ones(len(gaia)),
@@ -1439,7 +1648,15 @@ def match_gaia(ex, stars, gaia):
     ]
     out = gaia.copy()
     out[["x", "y"]] = sky @ ex["reference_plane"]
-    d, out["star"] = cKDTree(stars[["x", "y"]].values).query(out[["x", "y"]].values)
+    return out
+
+
+def match_gaia(ex, stars, gaia):
+    """Gaia DR4 sources matched to our stars within 0.7 px, at the epoch of the Roman images."""
+    stars = stars[outside_bright_areas(stars)]
+    out = gaia_positions(ex, gaia)
+    d, index = cKDTree(stars[["x", "y"]].values).query(out[["x", "y"]].values)
+    out["star"] = stars.index.to_numpy()[index]
     out = out[d < 0.7].sort_values("phot_g_mean_mag").drop_duplicates("star")
     out = out.join(stars[["mag", "bright_area"]], on="star")
     return out[~out.bright_area & ((out.mag - out.phot_g_mean_mag).abs() < 2.5)]  # no chance pairs
@@ -1448,7 +1665,7 @@ def match_gaia(ex, stars, gaia):
 def plot_gaia(field, stars, gaia, matched, picks):
     """How deep Gaia reaches in this field, and the motions it measures."""
     fig, ax = plt.subplots(1, 2, figsize=(12.5, 5), layout="constrained")
-    s, bins = stars[~stars.bright_area], np.arange(17, 27.1, 0.5)
+    s, bins = stars[outside_bright_areas(stars)], np.arange(17, 27.1, 0.5)
     ax[0].hist(s.mag, bins, histtype="step", lw=2, color=ORANGE, label="All our stars")
     ax[0].hist(
         matched.mag, bins, histtype="stepfilled", color=BLUE, alpha=0.6, label="Also in Gaia DR4"
@@ -1503,20 +1720,20 @@ def plot_before_after(field, ex, st, found, before, stars):
             (
                 row[1],
                 np.where(found["bright"], np.nan, sky - found["light"]),
-                stars[~stars.bright_area],
+                stars[outside_bright_areas(stars)],
                 "After: halos and spikes subtracted first",
             ),
         ):
             a.imshow(np.arcsinh(image), cmap="gray", vmin=-0.5, vmax=4.5, extent=e)
             a.set_facecolor("0.45")
             s = s[s.mag < limit]
-            ok = confirmed(s, FIELDS[field]["color_bands"])
-            a.scatter(
-                s.x[ok], s.y[ok], s=34, fc="none", ec=GREEN, lw=1, label="Also seen in F087 or F062"
-            )
-            a.scatter(
-                s.x[~ok], s.y[~ok], s=34, fc="none", ec=ORANGE, lw=1.4, label="Seen in F146 only"
-            )
+            checked, seen = color_check(s, FIELDS[field]["color_bands"])
+            for take, color, label_ in (
+                (seen, GREEN, "Seen in another filter"),
+                (checked & ~seen, ORANGE, "Seen in F146 only"),
+                (~checked, "0.55", "Not checked"),
+            ):
+                a.scatter(s.x[take], s.y[take], s=34, fc="none", ec=color, lw=1.2, label=label_)
             a.set(
                 xlim=(x0, x0 + width),
                 ylim=(y0, y0 + width),
@@ -1627,7 +1844,7 @@ def plot_light_curve_noise(field, stars, predicted, picks):
 def plot_colors(field, stars, similar, predicted_colors, picks):
     fig, ax = plt.subplots(1, 2, figsize=(12, 6.5), sharey=True, layout="constrained")
     for a, band in zip(ax, FIELDS[field]["color_bands"], strict=True):
-        s = outside_bright_areas(stars) & (stars[f"snr_{band}"] > 5)
+        s = outside_bright_areas(stars) & stars[f"checked_{band}"] & (stars[f"snr_{band}"] > 5)
         a.plot(
             (stars[band] - stars.mag)[s], stars.mag[s], ".", ms=2, c="0.7", label="All LMC stars"
         )
