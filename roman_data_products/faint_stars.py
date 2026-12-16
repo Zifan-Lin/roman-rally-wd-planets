@@ -106,8 +106,10 @@ HALO_FLOOR = 0.7  # in units of the residual stack scatter
 GLARE_ERROR = 0.05  # error of the halo and spike model, as a share of its light
 RIPPLE = np.arange(1, 8.01, 0.5)  # distances (px) at which the PSF error is measured
 GLARE_LIMIT = 70  # in units of the residual stack scatter
-OFF_IMAGE = (130, 17.5, 2)  # maximum distance (px), Gaia G limit, inner radius (px)
-SIGNED_RADII = (5, 100)
+# In 66 s exposures the faintest saturated star has Gaia G = 15.9, and the G = 16.1
+# white dwarf does not saturate. Use G < 16 for off-image stars.
+OFF_IMAGE = (130, 16, 2)  # maximum distance (px), Gaia G limit, inner radius (px)
+ARCHIVE_THREADS = 8
 POINT_LIMITS = (0.5, 0.4, 0.3)
 POINT_LOSS = 0.03
 POINT_BINS = tuple(range(21, 27))
@@ -178,7 +180,7 @@ def _input_catalogs(archive, path):
         if len(stems) >= rp.N_SERIES:
             print(f"Using {path}: {len(stems)} exposures.")
             return rows[rows.stem.isin(stems[: rp.N_SERIES])]
-    with ThreadPoolExecutor(worker_count()) as pool:
+    with ThreadPoolExecutor(ARCHIVE_THREADS) as pool:
         rows = pd.concat(
             pool.map(lambda n: rp._one_catalog(archive, n), range(1, rp.N_SERIES + 1)),
             ignore_index=True,
@@ -444,16 +446,9 @@ def rays(image, cx, cy, r0, rmax, start):
     return radius, out / flat
 
 
-def halo_sources(holes, stars, bright_limit, off_image):
+def halo_sources(holes, off_image):
     """The same positions and inner radii are used in every filter."""
-    bright = stars[(stars.mag < bright_limit) & ~stars.saturated]
-    return np.vstack(
-        (
-            np.c_[holes, np.zeros(len(holes), dtype=bool)],
-            np.c_[off_image, np.full(len(off_image), OFF_IMAGE[2]), np.zeros(len(off_image))],
-            np.c_[bright.x, bright.y, np.full(len(bright), SIGNED_RADII[0]), np.ones(len(bright))],
-        )
-    )
+    return np.vstack((holes, np.c_[off_image, np.full(len(off_image), OFF_IMAGE[2])]))
 
 
 def off_image_gaia(gaia, ex, size):
@@ -473,22 +468,19 @@ def saturated_light(image, sources, floor):
     parts = np.zeros((len(sources), n, n))
     total = np.zeros((n, n))
     off = ((sources[:, :2] < -0.5) | (sources[:, :2] > n / 2 - 0.5)).any(axis=1)
-    signed_sources = sources[:, 3].astype(bool)
-    kind = np.where(signed_sources, 2, off.astype(int))
-    order = np.lexsort((-sources[:, 2], kind))
+    order = np.lexsort((-sources[:, 2], off))
     for _ in range(2):  # twice, because the halos overlap
         for j in order:
-            x, y, inner_radius, signed = sources[j]
+            x, y, inner_radius = sources[j]
             cx, cy, r0 = cells(x), cells(y), 2 * inner_radius
             max_radius = np.hypot(max(abs(cx), abs(n - 1 - cx)), max(abs(cy), abs(n - 1 - cy)))
-            rmax = 2 * SIGNED_RADII[1] if signed else int(np.ceil(max_radius))
+            rmax = int(np.ceil(max_radius))
             total -= parts[j]
-            start = r0 if signed or off[j] else 0
+            start = r0 if off[j] else 0
             radius, table_ = rays(image - total, cx, cy, r0, rmax, start)
             halo = rp.quiet_nanmedian(table_, axis=1)
             spread = 1.4826 * rp.quiet_nanmedian(np.abs(table_ - halo[:, None]), axis=1)
-            level = np.abs(halo) if signed else halo
-            end = np.flatnonzero((level < floor) & (radius > 2 * r0))
+            end = np.flatnonzero((halo < floor) & (radius > 2 * r0))
             inner = (radius < (end[0] if len(end) else rmax + 1))[:, None]
             spike = table_ - halo[:, None]
             # A spike stands out along a long stretch of its ray, not only at one radius.
@@ -496,11 +488,6 @@ def saturated_light(image, sources, floor):
                 signal = spike / spread[:, None]
             strength = uniform_filter1d(np.nan_to_num(np.clip(signal, -3, 6)), 8 * RAY + 1, axis=0)
             strong = strength > SPIKE_LIMIT
-            if signed:
-                strength = uniform_filter1d(
-                    np.nan_to_num(np.clip(-signal, -3, 6)), 8 * RAY + 1, axis=0
-                )
-                strong |= strength > SPIKE_LIMIT
             light = np.where(inner, halo[:, None], 0) + np.where(
                 inner | strong, np.nan_to_num(spike), 0
             )
@@ -511,8 +498,7 @@ def saturated_light(image, sources, floor):
             part = map_coordinates(light, [r, turn], order=1, mode="nearest")
             parts[j] = np.where((r >= start) & (r <= rmax), part, 0)
             total += parts[j]
-    signed = sum(parts[j] for j in np.flatnonzero(signed_sources))
-    return np.maximum(total - signed, 0) + signed
+    return np.maximum(total, 0)
 
 
 def halo_image(st, model, light=None):
@@ -784,7 +770,7 @@ def find_stars(field, ex, st, gaia=None, *, point_limit=POINT_LIMITS[0]):
     f = FIELDS[field]
     off_image = off_image_gaia(gaia, ex, len(st["mean"]) / 2)
     key = dict(
-        step="stars-v5",
+        step="stars-v6",
         stack=str(st["settings"]),
         model=_file_key(f["psf"]),
         psf_point=f["psf_point"],
@@ -792,7 +778,6 @@ def find_stars(field, ex, st, gaia=None, *, point_limit=POINT_LIMITS[0]):
         limits=LIMITS,
         glare=(RAY, ANGLES, SPIKE_LIMIT, HALO_FLOOR, GLARE_ERROR, GLARE_LIMIT),
         off_image=(OFF_IMAGE, off_image.tolist()),
-        signed_radii=SIGNED_RADII,
         ripple=RIPPLE.tolist(),
         zp=F146_ZP,
     )
@@ -806,7 +791,7 @@ def find_stars(field, ex, st, gaia=None, *, point_limit=POINT_LIMITS[0]):
         psf, n_psf = stack_psf(st, native, (b, b + 2.5), box, holes, first)
         psf_ = spline(psf)
         before, sky, model = search(st, psf_, box, holes)
-        sources = halo_sources(holes, before, b, off_image)
+        sources = halo_sources(holes, off_image)
         stars = before[(before.mag < 21) & ~before.saturated]
         light, ripple = None, None
         for _ in range(2):  # measure the halos, search, then repeat with the new stars removed
@@ -1226,7 +1211,7 @@ def color_image(fs, field, band, ex, exposures):
             f"{band}: {len(paths) - len(pending)} of {len(paths)} cutouts already saved.",
             flush=True,
         )
-        with ThreadPoolExecutor(worker_count()) as pool:
+        with ThreadPoolExecutor(ARCHIVE_THREADS) as pool:
             list(pool.map(lambda a: _color_exposure(*a), pending))
         d = []
         for path in paths:

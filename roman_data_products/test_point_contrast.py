@@ -150,6 +150,7 @@ class WorkerCountTest(unittest.TestCase):
             with (
                 patch.object(fs, "CACHE", cache),
                 patch.object(fs, "worker_count", return_value=2) as limit,
+                patch.object(fs, "ThreadPoolExecutor", wraps=fs.ThreadPoolExecutor) as reads,
                 patch.object(fs.rp, "N_SERIES", 3),
                 patch.object(fs.rp, "_one_catalog", side_effect=catalog) as read,
                 patch.object(fs.rp, "catalog_light_curves", return_value=curve_rows) as curves,
@@ -163,7 +164,8 @@ class WorkerCountTest(unittest.TestCase):
                 cut.assert_called_once_with(
                     archive, curves.return_value, cache=cache / settings["stamps"], threads=2
                 )
-                self.assertEqual(limit.call_count, 2)  # catalogs and stamps
+                reads.assert_called_once_with(8)
+                limit.assert_called_once_with()  # stamp downloads
                 self.assertEqual(pd.read_parquet(rows_path).value.tolist(), [1, 2, 3])
                 with np.load(cache / settings["stamps"]) as stamps:
                     np.testing.assert_array_equal(stamps["sci"][:, 0, 0], [1, 2, 3])
@@ -173,7 +175,8 @@ class WorkerCountTest(unittest.TestCase):
                 self.assertEqual(read.call_count, 3)
                 self.assertEqual(cut_one.call_count, 3)
                 self.assertEqual(rows_path.stat().st_mtime_ns, written)
-                self.assertEqual(limit.call_count, 2)
+                reads.assert_called_once_with(8)
+                limit.assert_called_once_with()
 
 
 if __name__ == "__main__":
