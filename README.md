@@ -15,16 +15,24 @@ solution. Your job is to write a better one.
 
 ## The notebooks
 
+### Rally challenges
+
 | Notebook | What you do |
 |---|---|
 | [`01_planet_hunt.ipynb`](01_planet_hunt.ipynb) | Measure how precise Roman's light curves are, see a planet larger than its star, then write your own planet search. **Challenge 1:** one night of real stars from the Large Magellanic Cloud. **Challenge 2:** a full survey season of a white dwarf in the bulge. |
 | [`02_colors_and_motion.ipynb`](02_colors_and_motion.ipynb) | Pick out white dwarfs by color and motion. **Challenge 1:** calibrate Roman against Hubble's standard stars. **Challenge 2:** measure how fast three nearby white dwarfs move across the sky. |
 | [`03_raw_images_to_light_curve.ipynb`](03_raw_images_to_light_curve.ipynb) | Turn 216 raw Roman images of a real white dwarf into a light curve, and find out how a few bad pixels can fake a planet. Your light curve can then be searched in Notebook 1. |
-| [From Roman Data Products to Reliable Stellar Light Curves](roman_data_products/explore_roman_products.ipynb) | Guided tutorial on the Roman Research Nexus. Explore Roman data products, build a white dwarf light curve from 216 exposures, and test photometry on nine control stars. |
 
 You can start with any of the three Rally notebooks. Notebook 1 is the main planet hunt.
 
-The [tutorial setup guide](roman_data_products/README.md) covers running on the Nexus and
+### Guided tutorials on the Roman Research Nexus
+
+| Notebook | What you do |
+|---|---|
+| [From Roman Data Products to Reliable Stellar Light Curves](roman_data_products/explore_roman_products.ipynb) | Explore Roman data products, build a white dwarf light curve from 216 exposures, and test photometry on nine control stars. |
+| [Finding the Faint Stars That Roman's Catalogs Miss](roman_data_products/find_faint_stars.ipynb) | Stack 216 exposures of the Large Magellanic Cloud to find faint stars, measure their light curves, and test planet transit recovery in a simulated bulge survey season. |
+
+The [tutorial setup guide](roman_data_products/README.md) covers running both notebooks and
 preparing the control-star data.
 
 ## Getting started
