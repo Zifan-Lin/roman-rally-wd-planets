@@ -78,6 +78,19 @@ def test_our_fit(scene):
     check_flux(s, flux, err)
 
 
+def test_uniform_delta():
+    from roman_products import SATURATED
+
+    flag = tools.JUMP
+    data = np.array([[[0, -20, 0, 0, 0, np.nan, 20, 0, 0]]], dtype="f4")
+    delta = np.array([[[5, -7, -6, 4, 8, 4, 18, np.inf, 4]]], dtype="f4")
+    error = np.array([[[1, 1, 1, 0, 1, 1, 1, 1, np.nan]]], dtype="f4")
+    dq = np.array([[[flag, flag, flag, flag, flag | SATURATED, flag, flag, 0, flag]]])
+    added, clipped = tools.uniform_delta(data, error, dq, delta)
+    np.testing.assert_array_equal(added.ravel(), [5, -7, -6, 4, 0, 4, 18, 0, 4])
+    np.testing.assert_array_equal(clipped.ravel(), [5, 0, 0, 0, 0, 4, 18, 0, 0])
+
+
 def test_saved_result_matches_events(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "CACHE", tmp_path / "cache")
     monkeypatch.setattr(tools, "SOURCE", tmp_path)

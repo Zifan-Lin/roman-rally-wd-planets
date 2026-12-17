@@ -1,7 +1,10 @@
 """Compare transit photometry on the same Roman F146 cutouts."""
 
 import json
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,6 +201,57 @@ DUMO_EPOCHS = np.array(
 JUMP = int(rp.PIXEL_FLAGS.JUMP_DET)
 
 
+def read_dumo(archive, exposures):
+    """Cache one cutout per completed read and combine them into dumo.npz."""
+    path = CACHE / "dumo.npz"
+    parts = CACHE / "dumo"
+    if path.exists():
+        with np.load(path) as saved:
+            stored = saved["exposure"]
+            if np.isin(exposures, stored).all():
+                rows = pd.Index(stored).get_indexer(exposures)
+                return saved["dumo"][rows]
+            parts.mkdir(exist_ok=True)
+            for n, image in zip(stored, saved["dumo"], strict=True):
+                np.save(parts / f"{n:03}.npy", image)
+    parts.mkdir(exist_ok=True)
+    with np.load(CACHE / "stamps.npz") as stamps:
+        x0, y0 = stamps["x0"], stamps["y0"]
+
+    def read(n):
+        part = parts / f"{n:03}.npy"
+        if not part.exists():
+            x, y = x0[n - 1], y0[n - 1]
+            size = 2 * rp.HALF + 1
+            name = rp.SERIES.format(level="L2", n=n) + "_cal.asdf"
+            with rp.open_asdf(archive, name) as cal:
+                data = np.array(cal["dumo"][y : y + size, x : x + size])
+            with fs._atomic_output(part) as tmp:
+                np.save(tmp, data)
+        return np.load(part)
+
+    with ThreadPoolExecutor(min(4, rp.worker_count())) as pool:
+        result = np.stack(list(pool.map(read, exposures)))
+    with fs._atomic_output(path) as tmp:
+        np.savez_compressed(tmp, exposure=exposures, dumo=result)
+    for n in exposures:
+        (parts / f"{n:03}.npy").unlink()
+    if not any(parts.iterdir()):
+        parts.rmdir()
+    return result
+
+
+def uniform_delta(data, err, dq, dumo):
+    """Apply CrowdPhot's pinned defaults, taking the finite median of the cutout."""
+    added = np.where(np.isfinite(dumo) & ((dq & rp.SATURATED) == 0), dumo, 0).astype("f4")
+    median = rp.quiet_nanmedian(np.where(np.isfinite(data), data, np.nan), axis=(1, 2))
+    signal = data - median[:, None, None]
+    signal = np.where(np.isfinite(signal), np.maximum(signal, 0), 0)
+    keep = (err > 0) & (np.abs(added) <= 5 * np.hypot(err, 0.2 * signal))
+    clipped = np.where(((dq & JUMP) != 0) & ~keep, 0, added)
+    return added, clipped
+
+
 def baseline_curves(run, trial):
     """Compute the usual neighbor fluxes and reuse the original faint-star light curves."""
     ex, hosts = run.ex, trial.host
@@ -257,6 +311,122 @@ def usual_flux(run, trial):
         with fs._atomic_output(usual_path) as tmp:
             np.savez_compressed(tmp, settings=run.lc["settings"], usual=usual)
     return usual
+
+
+def dumo_results(run, trial, exposures=DUMO_EPOCHS):
+    """Re-fit the search white dwarf, catalog comparisons and seven sample stars."""
+    j = exposures - 1
+    usual = usual_flux(run, trial)
+    dumo = read_dumo(run.archive, exposures)
+    rows = pd.read_parquet(CACHE / fs.FIELDS[FIELD]["rows"])
+    catalog = rp.catalog_light_curves(rows)
+    with np.load(CACHE / "stamps.npz") as stamps:
+        data, err, dq = (stamps[k][j] for k in ("sci", "err", "dq"))
+        x0, y0 = stamps["x0"], stamps["y0"]
+        positions_ = rp.star_positions(catalog, {"x0": x0, "y0": y0})
+        middle = len(catalog["stems"]) // 2
+        # Search_light_curve always picks neighbors from its middle catalog. If
+        # that exposure is outside this subset, include its untouched cutout
+        # only as a reference and remove its measurement from the statistics.
+        reference = {k: stamps[k][middle] for k in ("sci", "err", "dq")}
+    included = j[len(j) // 2] == middle
+    indices = j if included else np.insert(j, len(j) // 2, middle)
+    keep = np.ones(len(indices), dtype=bool)
+    if not included:
+        keep[len(j) // 2] = False
+    search_catalog = dict(
+        catalog, stems=[catalog["stems"][i] for i in indices], mjd=catalog["mjd"][indices]
+    )
+    model = rp.ImagePSF(run.psf, oversampling=OVERSAMPLING)
+    added, clipped = uniform_delta(data, err, dq, dumo)
+    ex = run.ex
+    subsample = {
+        "err": ex["err"][j],
+        "bad": ex["bad"][j],
+        "maps": [ex["maps"][i] for i in j],
+    }
+    variants = ["Pipeline", "Add dumo", "Clip jumps"]
+    wd_curve, host_scatter, comp_scatter = [], [], []
+    for image in (data, data + added, data + clipped):
+        subset = {"sci": image, "err": err, "dq": dq}
+        if included:
+            search_images = subset.copy()
+        else:
+            search_images = {
+                key: np.insert(values, len(j) // 2, reference[key], axis=0)
+                for key, values in subset.items()
+            }
+        search_images.update(x0=x0[indices], y0=y0[indices])
+        with tempfile.TemporaryDirectory(dir=CACHE, prefix="wd-search-") as tmp:
+            previous = rp.CACHE
+            rp.CACHE = Path(tmp)
+            try:
+                search = rp.search_light_curve(
+                    rows, search_catalog, search_images, positions_[indices], model
+                )
+            finally:
+                rp.CACHE = previous
+        wd = search["curve"].flux.to_numpy()[keep]
+        wd_curve.append(100 * (wd / np.nanmedian(wd) - 1))
+        comp, _ = rp.psf_light_curves(subset, positions_[j, 1:], model)
+        comp_scatter.append(100 * rp.robust_scatter(comp, axis=0) / rp.quiet_nanmedian(comp, 0))
+        flux, _, lost = our_fit(
+            dict(subsample, sci=np.where(subsample["bad"], 0, image)),
+            run.native,
+            trial.xy,
+            run.stars.flux.to_numpy(),
+            usual,
+            run.found["light"],
+            range(len(j)),
+            parallel=True,
+        )
+        faint = np.where(lost[:, trial.host] <= fs.LOST_LIMIT, flux[:, trial.host], np.nan)
+        host_scatter.append(100 * fs.scatter(faint, axis=0) / rp.quiet_nanmedian(faint, 0))
+    comp_scatter = np.asarray(comp_scatter)
+    binned = []
+    edges = (18, 19, 20, 21, 22, 22.5)
+    for lo, hi in pairwise(edges):
+        stars = catalog["stars"].mag.iloc[1:].between(lo, hi)
+        binned.append(
+            [
+                f"{lo:g}–{hi:g}",
+                int(stars.sum()),
+                *rp.quiet_nanmedian(comp_scatter[:, stars], axis=1),
+            ]
+        )
+    flags, core = {}, None
+    for n in (3, 90, 102):
+        i = np.flatnonzero(exposures == n)[0]
+        x, y = np.rint(positions_[n - 1, 0]).astype(int)
+        box = np.s_[y - 2 : y + 3, x - 2 : x + 3]
+        jump = (dq[i][box] & JUMP) != 0
+        flags[n] = int(jump.sum())
+        if n == 3:
+            core = (data[i][box], jump)
+    # Inspect the strongest positive rejected jump in usable, faint-background pixels.
+    median = np.nanmedian(data, axis=(1, 2), keepdims=True)
+    candidate = np.where(
+        (added > 0) & (clipped == 0) & ~subsample["bad"] & (np.abs(data - median) < 3 * err),
+        added / err,
+        -np.inf,
+    )
+    candidate[:, :4] = candidate[:, -4:] = -np.inf
+    candidate[:, :, :4] = candidate[:, :, -4:] = -np.inf
+    i, y, x = np.unravel_index(np.argmax(candidate), candidate.shape)
+    if not np.isfinite(candidate[i, y, x]):
+        raise ValueError("No usable rejected jump in the cutouts.")
+    box = np.s_[i, y - 3 : y + 4, x - 3 : x + 4]
+    return {
+        "variants": variants,
+        "exposure": exposures,
+        "wd": wd_curve,
+        "wd_scatter": rp.robust_scatter(wd_curve, axis=1),
+        "host_scatter": host_scatter,
+        "bins": binned,
+        "flags": flags,
+        "core": core,
+        "cosmic": (int(exposures[i]), int(x), int(y), data[box], added[box], clipped[box]),
+    }
 
 
 def trial_signature(run, trial):
@@ -446,3 +616,81 @@ def figure_transits(run, trial, fit):
     ax.legend(ncol=4, fontsize=8)
     fig.suptitle(f"LMC F146 {run.picks.mag.iloc[j]:.2f}")
     figure_path(fig, "1_transit_injections")
+
+
+def figure_dumo(data):
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    fig = plt.figure(figsize=(10, 6), layout="constrained")
+    spec = fig.add_gridspec(2, 3)
+    ax = fig.add_subplot(spec[0, 0])
+    im, jump = data["core"]
+    ax.imshow(im, origin="lower", cmap="magma")
+    for y, x in np.argwhere(jump):
+        ax.add_patch(Rectangle((x - 0.5, y - 0.5), 1, 1, ec="cyan", fc="none", lw=0.9))
+    ax.set(title="White dwarf · exposure 3", xticks=[], yticks=[], xlabel="Cyan: jump flag")
+    n, _, _, before, delta, clipped = data["cosmic"]
+    before, delta, clipped = map(np.asarray, (before, delta, clipped))
+    for k, (name, image) in enumerate(
+        (("Add dumo", before + delta), ("Clip jumps", before + clipped)), 1
+    ):
+        ax = fig.add_subplot(spec[0, k])
+        ax.imshow(
+            image,
+            origin="lower",
+            cmap="magma",
+            vmin=np.nanmin(before),
+            vmax=np.nanmax(before + delta),
+        )
+        ax.add_patch(Rectangle((2.5, 2.5), 1, 1, ec="cyan", fc="none", lw=0.9))
+        ax.set(title=f"{name} · exposure {n}", xticks=[], yticks=[])
+    ax = fig.add_subplot(spec[1, :])
+    exposure = np.asarray(data["exposure"])
+    for label, flux in zip(data["variants"], data["wd"], strict=True):
+        plotted = np.full(exposure[-1], np.nan)
+        plotted[exposure - 1] = flux
+        ax.plot(np.arange(1, exposure[-1] + 1), plotted, ".-", lw=0.7, ms=5, label=label)
+    for n in (3, 90):
+        ax.axvline(n, color=".65", lw=0.7, ls=":", zorder=0)
+    ax.set(xlabel="Exposure", ylabel="White dwarf flux change (%)")
+    ax.legend(ncol=3)
+    figure_path(fig, "2_dumo")
+
+
+def dumo_section(run, trial, *, full=False):
+    if full:
+        epochs = np.arange(1, len(run.ex["sci"]) + 1)
+        scope = dict(trial_signature(run, trial), dumo_exposures=epochs.tolist())
+        data = result("dumo_full", scope, lambda: dumo_results(run, trial, epochs))
+        return data, scope["f146"]
+    saved = read_result(result_file("dumo", saved=True))
+    if run is None:
+        print("dumo: using saved 24-exposure result")
+        return saved["result"], saved["trial"]["f146"]
+    scope = dict(trial_signature(run, trial), dumo_exposures=DUMO_EPOCHS.tolist())
+    fresh = read_result(result_file("dumo", saved=False))
+    if saved and scope not in (fresh.get("trial"), saved.get("trial")):
+        print("dumo: using saved 24-exposure result from a different LMC cache")
+        return saved["result"], saved["trial"]["f146"]
+    return result("dumo", scope, lambda: dumo_results(run, trial)), scope["f146"]
+
+
+def show_dumo(magnitudes, dumo):
+    from IPython.display import display
+
+    exposures = list(dumo["exposure"])
+    cols = dumo["variants"]
+    rows = [dumo["wd_scatter"]]
+    index = [f"White dwarf scatter (%) across {len(exposures)} exposures"]
+    for n in (3, 90, 102):
+        rows.append(np.asarray(dumo["wd"])[:, exposures.index(n)])
+        count = dumo["flags"].get(n, dumo["flags"].get(str(n)))
+        index.append(f"Exposure {n} change (%) · {count}/25 core jumps")
+    display(pd.DataFrame(rows, index=index, columns=cols).round(2))
+    display(pd.DataFrame(dumo["bins"], columns=["Comparison F146", "Stars", *cols]).round(2))
+    faint = pd.DataFrame(np.asarray(dumo["host_scatter"]).T, columns=cols)
+    faint.insert(0, "Sample F146", [f"{m:.2f}" for m in magnitudes])
+    display(faint.round(2))
+    n, x, y = dumo["cosmic"][:3]
+    print(f"Cosmic-ray candidate: exposure {n}, cutout pixel ({x}, {y}).")
