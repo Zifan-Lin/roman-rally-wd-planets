@@ -873,22 +873,7 @@ def _trial(task):
             )
         )
         return trial_search(st, psf, box, holes, light, ripple)[["x", "y", "point_contrast"]]
-    rng = np.random.default_rng(seed)
-    g = np.arange(22, size - 21, 20)
-    x, y = (v.ravel() + rng.uniform(-6, 6, v.size) for v in np.meshgrid(g, g))
-    mag = rng.uniform(*mags, x.size)
-    flux = 10 ** (-0.4 * (mag - F146_ZP))
-    sci, err, o = sci.copy(), err.copy(), np.arange(-12, 13)
-    for i, (a, m) in enumerate(maps):
-        for u, v, f in zip(*(a[:, None] + m @ np.vstack([x, y])), flux, strict=True):
-            p, q = round(u) + o, round(v) + o
-            if min(p[0], q[0]) < 0 or max(p[-1], q[-1]) >= size:
-                continue
-            s, z = f * np.clip(_EX["native"](q - v, p - u), 0, None), np.ix_(q, p)
-            sci[i][z] += np.where(
-                bad[i][z], 0, s + rng.normal(size=s.shape) * np.sqrt(s * VARIANCE)
-            )
-            err[i][z] = np.sqrt(err[i][z] ** 2 + s * VARIANCE)
+    sci, err, x, y, mag = completeness_images(seed, mags, sci, err, bad, maps, _EX["native"])
     st = dict(zip(("mean", "error", "empty"), stack(sci, err, bad, maps, size), strict=True))
     stars = trial_search(st, psf, box, holes, light, ripple)
     xy = np.c_[x, y]
@@ -900,6 +885,28 @@ def _trial(task):
         out[f"found_mag_{limit}"] = fitted
         out[f"found_{limit}"] = (d < 0.75) & (np.abs(fitted - mag) < 0.5)
     return pd.DataFrame(out)
+
+
+def completeness_images(seed, mags, sci, err, bad, maps, native):
+    """Inject one completeness trial into copies of the native science and error arrays."""
+    size = sci.shape[-1]
+    rng = np.random.default_rng(seed)
+    g = np.arange(22, size - 21, 20)
+    x, y = (v.ravel() + rng.uniform(-6, 6, v.size) for v in np.meshgrid(g, g))
+    mag = rng.uniform(*mags, x.size)
+    flux = 10 ** (-0.4 * (mag - F146_ZP))
+    sci, err, o = sci.copy(), err.copy(), np.arange(-12, 13)
+    for i, (a, m) in enumerate(maps):
+        for u, v, f in zip(*(a[:, None] + m @ np.vstack([x, y])), flux, strict=True):
+            p, q = round(u) + o, round(v) + o
+            if min(p[0], q[0]) < 0 or max(p[-1], q[-1]) >= size:
+                continue
+            s, z = f * np.clip(native(q - v, p - u), 0, None), np.ix_(q, p)
+            sci[i][z] += np.where(
+                bad[i][z], 0, s + rng.normal(size=s.shape) * np.sqrt(s * VARIANCE)
+            )
+            err[i][z] = np.sqrt(err[i][z] ** 2 + s * VARIANCE)
+    return sci, err, x, y, mag
 
 
 def trial_search(st, psf, box, holes, light, ripple):

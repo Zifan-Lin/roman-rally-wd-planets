@@ -78,6 +78,22 @@ def test_our_fit(scene):
     check_flux(s, flux, err)
 
 
+def test_crowdphot(scene):
+    s = scene
+    flux, err, dropped = tools.crowdphot(
+        s["ex"],
+        s["sci"],
+        s["psf"],
+        s["xy"],
+        s["flux"],
+        np.arange(len(s["flux"])),
+        "synthetic-crowdphot",
+        probe=np.arange(21).reshape(3, 7) ** 2 + 0.125,
+    )
+    assert dropped.empty
+    check_flux(s, flux, err)
+
+
 def test_uniform_delta():
     from roman_products import SATURATED
 

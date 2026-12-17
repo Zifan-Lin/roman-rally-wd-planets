@@ -1,6 +1,9 @@
 """Compare transit photometry on the same Roman F146 cutouts."""
 
 import json
+import os
+import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -10,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+from astropy.wcs import WCS
 
 import faint_stars as fs
 import roman_products as rp
@@ -178,6 +182,118 @@ def relative(flux, error, original, scale=None):
     if scale is None:
         return flux / reference, error / reference
     return 1 + (flux - reference) / scale, error / scale
+
+
+def sky_wcs(ex, epoch):
+    """Use the fitted affine alignment with the reference tangent point."""
+    ra, dec = ex["sky_origin"]
+    ref = ex["reference_plane"]
+    offset, transform = ex["maps"][epoch]
+    matrix = transform @ ref[1:].T
+    center = offset + transform @ ref[0]
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crval = [ra, dec]
+    wcs.wcs.crpix = center + 1  # FITS centers are one-based.
+    wcs.wcs.cd = np.linalg.inv(matrix) / 3600
+    return wcs
+
+
+def checked_command(args, **kwargs):
+    """Keep process logs and report elapsed time and peak RSS of the tool."""
+    wrapper = """
+import resource
+import subprocess
+import sys
+import time
+
+start = time.monotonic()
+result = subprocess.run(sys.argv[2:], timeout=int(sys.argv[1]), check=False)
+rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+if sys.platform != "darwin":
+    rss *= 1024
+print(f"{time.monotonic() - start:.2f} seconds; {rss / 2**20:.1f} MiB peak RSS", flush=True)
+raise SystemExit(result.returncode)
+"""
+    log = kwargs.pop("log")
+    with log.open("w") as stream:
+        process = subprocess.run(
+            [sys.executable, "-c", wrapper, str(MAX_SECONDS), *map(str, args)],
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            check=False,
+            **kwargs,
+        )
+    if process.returncode:
+        raise RuntimeError(f"{args[0]} exited with status {process.returncode}. See {log}.")
+
+
+def binary_input(root, arrays, values):
+    """Write C-order little-endian doubles and their dimensions in TOML."""
+    lines = [f"{key} = {json.dumps(value)}" for key, value in values.items()]
+    lines.append("[shapes]")
+    for key, array in arrays.items():
+        np.asarray(array, dtype="<f8", order="C").tofile(root / f"{key}.bin")
+        lines.append(f"{key} = {list(array.shape)}")
+    (root / "input.toml").write_text("\n".join(lines) + "\n")
+
+
+def crowdphot(ex, sci, psf, xy, flux, keep, name, *, wings=None, probe=None):
+    """Run one forced or blind fit and return only the requested light curves."""
+    CACHE.mkdir(exist_ok=True)
+    tools = TOOLS.resolve()
+    weight = np.zeros_like(ex["err"])
+    np.divide(1, ex["err"] ** 2, out=weight, where=(~ex["bad"]) & (ex["err"] > 0))
+    wcs = [sky_wcs(ex, i) for i in range(len(sci))]
+    geometry = np.array([np.r_[w.wcs.crpix, w.wcs.cd.ravel()] for w in wcs])
+    sky = wcs[0].all_pix2world(positions(ex, xy)[0], 0)
+    with tempfile.TemporaryDirectory(dir=CACHE, prefix="crowdphot-") as tmp:
+        root = Path(tmp).resolve()
+        arrays = {"sci": sci, "weight": weight, "geometry": geometry, "stars": np.c_[sky, flux]}
+        arrays.update(keep=np.asarray(keep, dtype=float), psf=psf)
+        if wings is not None:
+            arrays["wings"] = wings
+        if probe is not None:
+            arrays["probe"] = probe
+        binary_input(
+            root,
+            arrays,
+            {
+                "sky_origin": list(ex["sky_origin"]),
+                "oversampling": OVERSAMPLING,
+                "mode": "detect" if wings is not None else "forced",
+            },
+        )
+        env = dict(os.environ, JULIA_DEPOT_PATH=str(tools / "julia-depot"))
+        options = [
+            f"--project={tools / 'crowdphot-env'}",
+            "--startup-file=no",
+            f"--threads={rp._available_cpus()}",
+        ]
+        checked_command(
+            [tools / "julia/bin/julia", *options, SOURCE / "run_crowdphot.jl", root],
+            env=env,
+            log=CACHE / f"{name}.log",
+        )
+        catalog = pd.read_csv(root / "catalog.csv")
+        if wings is not None:
+            catalog[["x", "y"]] = wcs[0].all_world2pix(catalog[["ra", "dec"]], 0)
+            offset, matrix = ex["maps"][0]
+            catalog[["x", "y"]] = (catalog[["x", "y"]].to_numpy() - offset) @ np.linalg.inv(
+                matrix
+            ).T
+            return catalog
+        forced = pd.read_csv(root / "forced.csv")
+        dropped = pd.read_csv(root / "dropped.csv")
+        result = []
+        for key in ("flux", "flux_err"):
+            table = forced.pivot(index="image", columns="initial_row", values=key)
+            result.append(table.reindex(index=np.arange(1, len(sci) + 1), columns=keep + 1).values)
+        if probe is not None:
+            np.testing.assert_array_equal(np.loadtxt(root / "probe.csv", delimiter=","), probe)
+            expected = positions(ex, xy)[forced.image.to_numpy() - 1, forced.initial_row - 1]
+            np.testing.assert_allclose(forced[["x", "y"]], expected, atol=0.002, rtol=0)
+        return (*result, dropped)
 
 
 DUMO_EPOCHS = np.array(
@@ -429,6 +545,92 @@ def dumo_results(run, trial, exposures=DUMO_EPOCHS):
     }
 
 
+def crowdphot_results(run, trial):
+    import asdf
+
+    ex = run.ex
+    start = run.stars.flux.to_numpy()
+    base, error, dropped_base = crowdphot(
+        ex,
+        ex["sci"],
+        run.psf,
+        trial.xy,
+        start,
+        trial.host,
+        "crowdphot-original",
+    )
+    changed, _, dropped_trial = crowdphot(
+        ex,
+        trial.image,
+        run.psf,
+        trial.xy,
+        start,
+        trial.host,
+        "crowdphot-transits",
+    )
+    fit = (*relative(base, error, base), relative(changed, error, base)[0])
+    with asdf.open(CACHE / fs.FIELDS[FIELD]["psf"], memmap=False) as doc:
+        wings = np.array(doc["roman"]["extended_psf"])
+    none = np.empty(0)
+    blind = crowdphot(ex, ex["sci"], run.psf, trial.xy, start, none, "crowdphot-blind", wings=wings)
+    images, err, x, y, mag = fs.completeness_images(
+        1,
+        fs.FIELDS[FIELD]["injected_mags"],
+        ex["sci"],
+        ex["err"],
+        ex["bad"],
+        ex["maps"],
+        run.native,
+    )
+    injected = run.injected.iloc[: len(x)]
+    np.testing.assert_array_equal(injected[["x", "y", "mag"]], np.c_[x, y, mag])
+    found = crowdphot(
+        dict(ex, err=err),
+        images,
+        run.psf,
+        trial.xy,
+        start,
+        none,
+        "crowdphot-completeness",
+        wings=wings,
+    )
+    del images, err
+    found["mag"] = fs.magnitude(found.flux)
+    distance, fitted = fs.injection_match(found, np.c_[x, y])
+    recovered = (distance < 0.75) & (np.abs(fitted - mag) < 0.5)
+    recovery = []
+    for low in range(21, 27):
+        use = (mag >= low) & (mag < low + 1)
+        recovery.append(
+            [
+                low,
+                int(use.sum()),
+                float(100 * injected.found.to_numpy()[use].mean()),
+                float(100 * recovered[use].mean()),
+            ]
+        )
+    blind["mag"] = fs.magnitude(blind.flux.to_numpy())
+    blind["bright_area"] = fs.inside(run.found["bright"], blind.x, blind.y)
+    blind["saturated"], blind["point_like"] = False, True
+    for band in fs.FIELDS[FIELD]["color_bands"]:
+        blind[f"checked_{band}"], blind[f"snr_{band}"] = False, np.nan
+    spikes = fs.spike_table(
+        FIELD,
+        (
+            ("Our search", run.stars),
+            ("CrowdPhot", blind),
+            ("CrowdPhot, spike ratio ≤ 1", blind[~(blind.spike_ratio > 1)]),
+        ),
+    )
+    return {
+        "fit": fit,
+        "dropped": [dropped_base.to_dict("records"), dropped_trial.to_dict("records")],
+        "recovery": recovery,
+        "spikes": spikes.to_dict("list"),
+        "blind": blind[["x", "y", "mag"]].to_numpy(),
+    }
+
+
 def trial_signature(run, trial):
     """Identify inputs, measured hosts and all selected events for a comparison."""
     return {
@@ -658,6 +860,39 @@ def figure_dumo(data):
     figure_path(fig, "2_dumo")
 
 
+def figure_crowdphot(run, data):
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4), layout="constrained")
+    rec = np.asarray(data["recovery"])
+    for c, label in enumerate(("Our search", "CrowdPhot"), 2):
+        axes[0].plot(rec[:, 0] + 0.5, rec[:, c], ".-", label=label)
+    axes[0].set(
+        xlabel="Injected F146 magnitude",
+        ylabel="Recovered (%)",
+        ylim=(-3, 103),
+        xticks=rec[:, 0] + 0.5,
+        xticklabels=[f"{n:g}–{n + 1:g}" for n in rec[:, 0]],
+    )
+    axes[0].legend()
+    (x, y), _ = fs.FIELDS[FIELD]["spikes"]
+    dx, dy = fs._reference_stamp_offset(FIELD)
+    c = (round(x + dx), round(y + dy))
+    y0, y1 = max(0, c[1] - 78), min(run.deep["mean"].shape[0] // 2 - 1, c[1] + 78)
+    x0, x1 = c[0] - 78, c[0] + 78
+    im = run.deep["mean"][2 * y0 : 2 * y1, 2 * x0 : 2 * x1]
+    from matplotlib.colors import AsinhNorm
+
+    norm = AsinhNorm(vmin=np.nanpercentile(im, 10), vmax=np.nanpercentile(im, 99.9))
+    catalogs = [run.stars[["x", "y", "mag"]].to_numpy(), np.asarray(data["blind"])]
+    for ax, stars, title in zip(axes[1:], catalogs, ("Our search", "CrowdPhot"), strict=True):
+        ax.imshow(im, origin="lower", extent=(x0, x1, y0, y1), cmap="gray", norm=norm)
+        ax.scatter(stars[:, 0], stars[:, 1], s=6, ec="cyan", fc="none", lw=0.55, alpha=0.6)
+        ax.set(xlim=(x0, x1), ylim=(y0, y1), title=title, xlabel="Reference x (pixels)")
+    axes[1].set_ylabel("Reference y (pixels)")
+    figure_path(fig, "3_crowdphot")
+
+
 def dumo_section(run, trial, *, full=False):
     if full:
         epochs = np.arange(1, len(run.ex["sci"]) + 1)
@@ -694,3 +929,20 @@ def show_dumo(magnitudes, dumo):
     display(faint.round(2))
     n, x, y = dumo["cosmic"][:3]
     print(f"Cosmic-ray candidate: exposure {n}, cutout pixel ({x}, {y}).")
+
+
+def show_crowdphot(crowd):
+    from IPython.display import display
+
+    recovered = pd.DataFrame(
+        crowd["recovery"],
+        columns=["F146 lower edge", "Injected", "Our search (%)", "CrowdPhot (%)"],
+    )
+    display(recovered.round(1))
+    spikes = pd.DataFrame(crowd["spikes"]).iloc[:, :3].copy()
+    spikes["Excess on spikes"] = spikes["Detections on the spikes"] - spikes["Expected there"]
+    display(spikes.round(1))
+    for name, rows in zip(("Original", "Injected transits"), crowd["dropped"], strict=True):
+        print(f"{name}: {len(rows)} starting stars dropped")
+        if rows:
+            display(pd.DataFrame(rows))
