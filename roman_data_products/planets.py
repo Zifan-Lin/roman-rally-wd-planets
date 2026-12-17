@@ -232,7 +232,7 @@ def plot_recovery(trials):
     ax[0].plot([], [], "o", mfc="white", mec="k", label="Bulge noise levels")
     ax[0].set_ylabel("Share of injected planets (%)")
     ax[0].legend(loc="lower left")
-    rp.save(fig, "12_planet_recovery")
+    rp.save(fig, "13_planet_recovery")
 
 
 def phase_days(period, start):
@@ -334,7 +334,7 @@ def plot_examples(light_curves, stars, injected, picks, examples, *, field=None)
     ax[-1, 0].set_xlabel("Days since the season began")
     ax[-1, 1].set_xlabel("Minutes from mid-transit")
     fig.supylabel(FLUX_LABEL)
-    rp.save(fig, "9_planet_examples")
+    rp.save(fig, "10_planet_examples")
 
 
 def plot_trial_grid(light_curves, stars, injected, picks, trials):
@@ -375,7 +375,7 @@ def plot_trial_grid(light_curves, stars, injected, picks, trials):
         Line2D([], [], color="#333333", marker="o", ls="none", label="4-minute mean"),
     ]
     fig.legend(handles=handles, loc="outside upper center", ncols=len(handles), frameon=False)
-    rp.save(fig, "10_planet_trial_grid")
+    rp.save(fig, "11_planet_trial_grid")
 
 
 def plot_all_trials(trials):
@@ -417,4 +417,4 @@ def plot_all_trials(trials):
         ncols=4,
         frameon=False,
     )
-    rp.save(fig, "11_all_planet_trials")
+    rp.save(fig, "12_all_planet_trials")
