@@ -36,6 +36,7 @@ from scipy.ndimage import (
     maximum_filter,
     uniform_filter1d,
 )
+from scipy.signal import fftconvolve
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import lsmr
 from scipy.spatial import cKDTree
@@ -94,6 +95,13 @@ FIELDS = {
         "prepare_inputs": False,
     },
 }
+FIELDS["galactic_center"] = dict(
+    FIELDS["bulge"],
+    stamps="galactic_center_stamps.npz",
+    rows="galactic_center_rows.parquet",
+    observation_date="2026-09-29",
+    injected_mags=(16, 24),
+)
 LIMITS = (50, 20, 10, 7, 5, 5)  # detection limits of the successive rounds, in sigma
 ANGLES = 2880  # rays around each halo source
 RAY = 12  # half-length of the running median along a ray (px)
@@ -1354,9 +1362,9 @@ def recovery_table(field, ex, found, injected, stars, bins):
             "Injected stars found (%)",
             "Our stars",
             "In Roman's catalog",
-            "Found in both halves (%)",
-            "Could be checked (%)",
-            "Seen in another filter (%)",
+            "Found in even and odd exposures (%)",
+            "Checkable in F087 or F062 (%)",
+            "Seen in F087 or F062 (%)",
         ),
     )
 
@@ -1414,6 +1422,156 @@ def picks_table(picks):
             "Simulated white dwarfs brighter (%)": picks.percent_brighter.round().astype(int),
         }
     )
+
+
+BLENDING_PERCENTILES = (16, 50, 84)
+BLENDING_RADIUS = 2
+BLENDING_EDGE = 20
+
+
+def _aperture_response():
+    """Fraction of one star's light in the aperture, versus its y and x offset in pixels."""
+    psf = roman_model("lmc")[0]
+    # Supersample the circular aperture. Convolution tabulates its integral over the
+    # same PSF at all offsets, including the PSF's angular variation.
+    radius = BLENDING_RADIUS * 10
+    offset = np.arange(-radius, radius + 1) / 10
+    aperture = np.hypot(offset[:, None], offset) <= BLENDING_RADIUS
+    extent = BLENDING_EDGE * 10 + radius
+    grid = np.arange(-extent, extent + 1) / 10
+    weight = fftconvolve(psf(grid, grid), aperture, mode="valid")
+    weight *= np.pi * BLENDING_RADIUS**2 / aperture.sum()
+    centers = grid[radius:-radius]
+    return RectBivariateSpline(centers, centers, weight)
+
+
+def _neighbor_light_at(stars, positions, response):
+    xy = stars[["x", "y"]].to_numpy()
+    nearby = cKDTree(xy).query_ball_point(positions, BLENDING_EDGE)
+    counts = np.array([len(indices) for indices in nearby], dtype=int)
+    owners = np.repeat(np.arange(len(positions)), counts)
+    indices = np.concatenate(nearby).astype(int)
+    dx, dy = (positions[owners] - xy[indices]).T
+    light = stars.flux.to_numpy()[indices] * response.ev(dy, dx)
+    return np.bincount(owners, weights=light, minlength=len(positions))
+
+
+def _blending_positions(found, n, seed):
+    bright = found["bright"]
+    size = len(bright) // 2
+    margin = 2 * BLENDING_EDGE
+    if size <= margin or bright[margin + 1 : -margin + 1, margin + 1 : -margin + 1].all():
+        raise ValueError("No area is available for the blending measurement")
+    if n <= 0:
+        raise ValueError("The number of positions must be positive")
+    rng = np.random.default_rng(seed)
+    accepted = []
+    remaining = n
+    while remaining:
+        trial = rng.uniform(BLENDING_EDGE, size - BLENDING_EDGE, (max(remaining, 256), 2))
+        good = trial[~inside(bright, *trial.T)][:remaining]
+        accepted.append(good)
+        remaining -= len(good)
+    return np.concatenate(accepted)
+
+
+def random_neighbor_light(field, stars, found, n=5000, seed=1):
+    """Neighbor light in DN/s at random clear positions. All fields use the in-focus PSF."""
+    if field not in FIELDS:
+        raise ValueError(f"Unknown field: {field}")
+    return _neighbor_light_at(stars, _blending_positions(found, n, seed), _aperture_response())
+
+
+def blending(light, field_magnitudes, color, n=200_000, seed=1):
+    """Pair random neighbor light with simulated white dwarf light in the same aperture."""
+    rng = np.random.default_rng(seed)
+    weights = field_magnitudes.percent_of_white_dwarfs.to_numpy()
+    bins = field_magnitudes.iloc[rng.choice(len(weights), n, p=weights / weights.sum())]
+    f146 = rng.uniform(bins.j_ab_low, bins.j_ab_high) + color
+    own_light = _aperture_response().ev(0, 0) * 10 ** (-0.4 * (f146 - F146_ZP))
+    return rng.choice(light, n) / own_light
+
+
+def _forecast_percentiles(histogram):
+    """Interpolate within the forecast's logarithmic bins."""
+    cumulative = histogram.percent.cumsum().to_numpy()
+    targets = cumulative[-1] * np.asarray(BLENDING_PERCENTILES) / 100
+    rows = np.searchsorted(cumulative, targets)
+    bins = histogram.iloc[rows]
+    weight = (targets - np.r_[0, cumulative][rows]) / bins.percent.to_numpy()
+    lo, hi = bins.ratio_low.to_numpy(), bins.ratio_high.to_numpy()
+    return lo * (hi / lo) ** weight
+
+
+def blending_table(measured, forecast):
+    """Summarize measured draws and forecast histograms from the plotted fields."""
+    rows = []
+    names = {"lmc": "LMC", "bulge": "Bulge", "galactic_center": "Galactic Center"}
+    for field, name in names.items():
+        if field in measured:
+            values = np.percentile(measured[field], BLENDING_PERCENTILES)
+            rows.append((f"{name}, measured", *values))
+        if field in forecast:
+            rows.append((f"{name}, forecast", *_forecast_percentiles(forecast[field])))
+    return (
+        pd.DataFrame(rows, columns=["Field", "Favorable", "Typical", "Unfavorable"])
+        .set_index("Field")
+        .map(lambda value: f"{float(f'{value:.2g}'):g}")
+    )
+
+
+def plot_blending(measured, forecast):
+    """Compare measured and forecast blending on the forecast's shared bins."""
+    titles = {"bulge": "Bulge fields", "galactic_center": "Galactic Center field"}
+    fields = [field for field in titles if field in forecast]
+    fig, axes = plt.subplots(
+        1,
+        len(fields),
+        figsize=(6.5 * len(fields), 4.9),
+        sharex=True,
+        sharey=True,
+        layout="constrained",
+        squeeze=False,
+    )
+    colors = ("#808080", "#257de0", "#f47230")
+    labels = ("Forecast", "Survey field, measured", "LMC field, measured")
+    peak = 0
+    handles = []
+    for field, ax in zip(fields, axes[0], strict=True):
+        model = forecast[field]
+        bins = np.r_[model.ratio_low.to_numpy(), model.ratio_high.iloc[-1]]
+        observed, lmc = measured[field], measured["lmc"]
+        histograms = [model.percent.to_numpy()] + [
+            100 * np.histogram(sample, bins)[0] / len(sample) for sample in (observed, lmc)
+        ]
+        quantiles = [_forecast_percentiles(model)] + [
+            np.percentile(sample, BLENDING_PERCENTILES) for sample in (observed, lmc)
+        ]
+        handles = []
+        for i, (hist, color) in enumerate(zip(histograms, colors, strict=True)):
+            handles.append(
+                ax.stairs(
+                    hist, bins, color=color, fill=i == 0, alpha=0.4 if i == 0 else 1, linewidth=1.8
+                )
+            )
+            peak = max(peak, hist.max())
+        for i, (p, color) in enumerate(zip(quantiles, colors, strict=True)):
+            y = 0.79 + 0.07 * i
+            transform = ax.get_xaxis_transform()
+            ax.plot(p[[0, 2]], [y, y], color=color, linewidth=1.4, transform=transform)
+            ax.plot(p, [y] * 3, "o", color=color, markersize=4, transform=transform)
+        ax.set(
+            title=titles[field],
+            xscale="log",
+            xlim=(0.1, 5000),
+            xlabel="Neighbors' light ÷ white dwarf's light",
+        )
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0, 0].set(ylim=(0, peak / 0.73), ylabel="Share of white dwarf positions (% per bin)")
+    fig.legend(handles, labels, loc="outside lower center", ncols=3)
+    rp.FIGURES.mkdir(exist_ok=True)
+    rp.save(fig, "9_blending")
+    return fig
 
 
 def _exposure_times(field, ex):
