@@ -13,27 +13,20 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+from astropy.io import fits
 from astropy.wcs import WCS
 
 import faint_stars as fs
 import roman_products as rp
 
 SOURCE = Path(__file__).resolve().parent
-
 CACHE = Path("cache")
-
 TOOLS = CACHE / "tools"
-
 FIELD = "lmc"
-
 SEED = 704
-
 EVENTS = ("Total", "Half", "Neighbor")
-
 OVERSAMPLING = 4
-
 PSF_RADIUS = 12
-
 MAX_SECONDS = 3500
 
 
@@ -296,6 +289,99 @@ def crowdphot(ex, sci, psf, xy, flux, keep, name, *, wings=None, probe=None):
         return (*result, dropped)
 
 
+def dazzle_grid(psf):
+    return SimpleNamespace(data=psf[None], oversampling=OVERSAMPLING, grid_xypos=[(0, 0)])
+
+
+def dazzle_run(ex, sci, psf, xy, mjd, name, analyze=None):
+    """Write the input FITS files, run the pinned script, then measure and discard images."""
+    tools = TOOLS.resolve()
+    sys.path.insert(0, str(tools / "Dazzle"))
+    try:
+        from dazzle import photometry
+    finally:
+        sys.path.pop(0)
+    CACHE.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=CACHE, prefix="dazzle-") as tmp:
+        root = Path(tmp).resolve()
+        inputs = []
+        for i, (image, error, bad, (start, end)) in enumerate(
+            zip(sci, ex["err"], ex["bad"], mjd, strict=True)
+        ):
+            header = sky_wcs(ex, i).to_header()
+            header["MJD-BEG"], header["MJD-END"] = start, end
+            header["EXPTIME"], header["FILTER"] = (end - start) * 86400, "F146"
+            path = root / f"exposure_{i:03}.fits"
+            fits.HDUList(
+                [
+                    fits.PrimaryHDU(image, header),
+                    fits.ImageHDU(np.where(bad, np.nan, error)),
+                ]
+            ).writeto(path)
+            inputs.append(path)
+        (root / "images.lst").write_text("\n".join(map(str, inputs)) + "\n")
+        h, w = sci.shape[-2:]
+        config = {
+            "data_dir": str(root),
+            "output_dir": str(root / "diff"),
+            "image_list": str(root / "images.lst"),
+            "input_xrange": [0, w],
+            "input_yrange": [0, h],
+            "image_splits": 1,
+        }
+        (root / "config.json").write_text(json.dumps(config))
+        env = dict(os.environ, DAZZLE_PROCESSES="1", PYTHONDONTWRITEBYTECODE="1")
+        checked_command(
+            [
+                sys.executable,
+                tools / "Dazzle/tests/test_difference_images.py",
+                root / "config.json",
+            ],
+            cwd=root,
+            env=env,
+            log=CACHE / f"{name}.log",
+        )
+        outputs = sorted((root / "diff_0_0").glob("d_*_exposure_*.fits"))
+        if len(outputs) != len(inputs):
+            raise ValueError(f"Dazzle wrote {len(outputs)} of {len(inputs)} difference images")
+        images = [photometry.Image(path) for path in outputs]
+        if [Path(im.source_file).name for im in images] != [p.name for p in inputs]:
+            raise ValueError("Dazzle difference images are not in input exposure order.")
+        # Dazzle writes full input-size images in native pixel coordinates.
+        shifts = np.array([[im.dx_int + im.dx_sub, im.dy_int + im.dy_sub] for im in images])
+        expected = positions(ex, xy)
+        ref_pos = expected[0] - shifts[0]
+        residual = np.linalg.norm(ref_pos + shifts[:, None, :] - expected, axis=-1)
+        print(
+            f"{name}: Dazzle position differences from affine alignment, "
+            f"median {np.median(residual):.4f} px, maximum {np.max(residual):.4f} px"
+        )
+        if name.startswith("synthetic"):
+            np.testing.assert_array_less(residual, 0.06)
+        grid = dazzle_grid(psf)
+        curves = []
+        # Use the same affine positions as the other light curves, even though
+        # Dazzle's reference construction can only model shifts.
+        for j, p in enumerate(xy):
+            samples = [
+                difference_stamp(im.data, im.inv_var, native - p)
+                for im, native in zip(images, expected[:, j], strict=True)
+            ]
+            fitter = photometry.StackFitter(samples, grid, p, 3, fit_radius=3, swap_axes=False)
+            curves.append(
+                photometry.photometry_stack(
+                    samples,
+                    grid,
+                    p,
+                    aperture_radius=3,
+                    normalize="none",
+                    fitter=fitter,
+                )
+            )
+        out = [np.column_stack([curve[key] for curve in curves]) for key in ("flux", "err_flux")]
+        return (*out, None if analyze is None else analyze(photometry, images, grid, xy, ex))
+
+
 DUMO_EPOCHS = np.array(
     sorted(
         [
@@ -313,7 +399,6 @@ DUMO_EPOCHS = np.array(
         ]
     )
 )
-
 JUMP = int(rp.PIXEL_FLAGS.JUMP_DET)
 
 
@@ -631,6 +716,197 @@ def crowdphot_results(run, trial):
     }
 
 
+def dazzle_results(run, trial):
+    """Use the same images and PSF for the light curves and difference-image positions."""
+    ex = run.ex
+    rows = pd.read_parquet(
+        CACHE / fs.FIELDS[FIELD]["rows"], columns=["stem", "start_time", "end_time"]
+    )
+    times = rows.groupby("stem").first().loc[ex["stems"]]
+    from astropy.time import Time
+
+    mjd = np.column_stack([Time(times[k].astype(str).tolist()).mjd for k in times])
+    xy = trial.xy[np.r_[trial.host, trial.neighbors]]
+    base, error, _ = dazzle_run(ex, ex["sci"], run.psf, xy, mjd, "dazzle-original")
+    changed, _, localization = dazzle_run(
+        ex,
+        trial.image,
+        run.psf,
+        xy,
+        mjd,
+        "dazzle-transits",
+        lambda *args: localize(*args, trial),
+    )
+    n = len(trial.host)
+    scale = trial.normal[trial.host]
+    fit = (
+        *relative(base[:, :n], error[:, :n], base[:, :n], scale),
+        relative(changed[:, :n], error[:, :n], base[:, :n], scale)[0],
+    )
+    return {"fit": fit, "localization": localization}
+
+
+def localize(photometry, images, grid, ref_pos, ex, trial):
+    """Fit equally centered searches to registered single images and bootstrap means."""
+    from scipy.ndimage import map_coordinates
+
+    rng = np.random.default_rng(SEED)
+    result = []
+    for j, host in enumerate(ref_pos[: len(trial.host)][trial.blends]):
+        neighbor = ref_pos[len(trial.host) + j]
+        midpoint = (host + neighbor) / 2
+        radius = np.linalg.norm(host - neighbor) / 2 + 1
+        origin = np.rint(midpoint).astype(int) - 10
+        a, b = np.indices((21, 21), dtype=float) + origin[:, None, None]
+
+        for event in ("Total", "Neighbor"):
+            stamps, variances = [], []
+            for i in trial.event[event]:
+                im = images[i]
+                shift, matrix = ex["maps"][i]
+                coords = np.einsum("ij,jxy->ixy", matrix, np.stack([a, b])) + shift[:, None, None]
+                good = im.inv_var > 0
+                # Interpolate the variance with squared bilinear weights.
+                x, y = (np.floor(c).astype(int) for c in coords)
+                u, v = coords[0] - x, coords[1] - y
+                variance = np.zeros(a.shape)
+                for dx, dy, factor in (
+                    (0, 0, (1 - u) * (1 - v)),
+                    (1, 0, u * (1 - v)),
+                    (0, 1, (1 - u) * v),
+                    (1, 1, u * v),
+                ):
+                    weight = im.inv_var[x + dx, y + dy]
+                    variance += np.divide(
+                        factor**2, weight, out=np.zeros_like(factor), where=weight > 0
+                    )
+                coverage = map_coordinates(good.astype(float), coords, order=1)
+                stamps.append(
+                    np.where(coverage > 0.999, map_coordinates(im.data, coords, order=1), np.nan)
+                )
+                variances.append(np.where(coverage > 0.999, variance, np.nan))
+            stamps, variances = np.asarray(stamps), np.asarray(variances)
+            mean, weight = average_difference(stamps, variances)
+            center = signed_fit(
+                photometry, [difference_stamp(mean, weight)], grid, midpoint - origin, radius
+            )
+            center["position"] += origin
+            samples = []
+            for selected in rng.integers(0, len(stamps), size=(200, len(stamps))):
+                image, ivar = average_difference(stamps[selected], variances[selected])
+                fitted = signed_fit(
+                    photometry, [difference_stamp(image, ivar)], grid, midpoint - origin, radius
+                )
+                samples.append(fitted["position"] + origin)
+            # Single-exposure fits use native pixels, with the same search center and extent.
+            singles = []
+            for i in trial.event[event]:
+                shift, matrix = ex["maps"][i]
+                sample = difference_stamp(
+                    images[i].data, images[i].inv_var, shift + matrix @ midpoint - midpoint
+                )
+                singles.append(signed_fit(photometry, [sample], grid, midpoint, radius))
+            result.append(
+                {
+                    "event": event,
+                    "host": host,
+                    "neighbor": neighbor,
+                    "origin": origin,
+                    "mean": mean,
+                    "center": center,
+                    "bootstrap": np.asarray(samples),
+                    "singles": singles,
+                }
+            )
+    return result
+
+
+def difference_stamp(data, weight, shift=(0.0, 0.0)):
+    return SimpleNamespace(
+        data=data, inv_var=weight, dx_int=0, dy_int=0, dx_sub=shift[0], dy_sub=shift[1]
+    )
+
+
+def average_difference(stamps, variances):
+    """Average the available registered pixels and propagate their variances."""
+    valid = np.isfinite(stamps) & np.isfinite(variances) & (variances > 0)
+    n = valid.sum(0)
+    total_var = np.where(valid, variances, 0).sum(0)
+    mean, weight = np.zeros(n.shape), np.zeros(n.shape)
+    np.divide(np.where(valid, stamps, 0).sum(0), n, out=mean, where=n > 0)
+    np.divide(n**2, total_var, out=weight, where=total_var > 0)
+    return mean, weight
+
+
+def signed_fit(photometry, images, grid, midpoint, radius):
+    """Seed fit_star from the strongest negative PSF response in a common search box."""
+    fitter = photometry.StackFitter(images, grid, midpoint, 3, fit_radius=3, swap_axes=False)
+    offsets = np.linspace(-radius, radius, 2 * int(np.ceil(radius / 0.5)) + 1)
+    best, seed = 0, None
+    for dx in offsets:
+        for dy in offsets:
+            candidate = midpoint + [dx, dy]
+            data, weight, psf, _, _, _ = fitter.stamps(candidate)
+            norm = np.sqrt(np.sum(psf**2 * weight))
+            if norm > 0:
+                score = np.sum(psf * data * weight) / norm
+                if score < best:
+                    best, seed = score, candidate
+    if seed is not None:
+        fit = photometry.fit_star(
+            images,
+            grid,
+            seed,
+            fit_radius=3,
+            search=0,
+            swap_axes=False,
+            clip=None,
+        )
+        xy, flux = fit["position"], float(fit["flux"][0])
+        if flux < 0 and np.all(np.abs(xy - midpoint) <= radius):
+            return {"position": xy, "flux": flux}
+    return {"position": np.full(2, np.nan), "flux": np.nan}
+
+
+def measure(methods, trial, labels):
+    rows = []
+    for method, curves in methods.items():
+        original, errors, modified = map(np.asarray, curves)
+        sigma = fs.scatter(original, axis=0)
+        false = np.sum(original < 1 - 5 * sigma, axis=0)
+        total, half, neighbor = (modified[trial.event[name]] for name in EVENTS)
+        depths = [100 * rp.quiet_nanmedian(1 - data, 0) for data in (total, half, neighbor)]
+        rates = [100 * np.mean(data < 1 - 5 * sigma, 0) for data in (total, half)]
+        values = np.array(
+            [
+                100 * sigma,
+                sigma / rp.quiet_nanmedian(errors, 0),
+                *depths[:2],
+                *rates,
+                false,
+                depths[2],
+            ]
+        )
+        values[-1, ~trial.blends] = np.nan
+        for name, v in zip(labels, values.T, strict=True):
+            rows.append([method, name, *v])
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "Method",
+            "F146",
+            "Scatter (%)",
+            "Scatter ÷ error",
+            "Total depth (%)",
+            "Half depth (%)",
+            "Total >5σ (%)",
+            "Half >5σ (%)",
+            "Uninjected >5σ",
+            "Neighbor dip (%)",
+        ],
+    )
+
+
 def trial_signature(run, trial):
     """Identify inputs, measured hosts and all selected events for a comparison."""
     return {
@@ -891,6 +1167,123 @@ def figure_crowdphot(run, data):
         ax.set(xlim=(x0, x1), ylim=(y0, y1), title=title, xlabel="Reference x (pixels)")
     axes[1].set_ylabel("Reference y (pixels)")
     figure_path(fig, "3_crowdphot")
+
+
+def quantile(values, percent):
+    values = np.asarray(values)
+    return (
+        np.percentile(values[np.isfinite(values)], percent) if np.isfinite(values).any() else np.nan
+    )
+
+
+def position_table(data, labels):
+    labels = tuple(labels)
+    rows = []
+    for k, row in enumerate(data["localization"]):
+        center = np.asarray(row["center"]["position"])
+        host, neighbor = np.asarray(row["host"]), np.asarray(row["neighbor"])
+        samples = np.asarray(row["bootstrap"])
+        ds = np.linalg.norm(samples - center, axis=1)
+        valid = np.isfinite(samples).all(axis=1)
+        target, alternate = (host, neighbor) if row["event"] == "Total" else (neighbor, host)
+        assigned = np.linalg.norm(samples - target, axis=1) < np.linalg.norm(
+            samples - alternate, axis=1
+        )
+        single = row["singles"]
+        xy = np.array([fit["position"] for fit in single])
+        toward_host = np.linalg.norm(xy - host, axis=1) < np.linalg.norm(xy - neighbor, axis=1)
+        correct = toward_host if row["event"] == "Total" else ~toward_host
+        usable = np.array([fit["flux"] < 0 for fit in single])
+        rows.append(
+            [
+                labels[k // 2],
+                row["event"],
+                np.linalg.norm(center - host),
+                np.linalg.norm(center - neighbor),
+                quantile(ds, 68),
+                int(valid.sum()),
+                int(np.sum(assigned & valid)),
+                int(np.sum(correct & usable)),
+            ]
+        )
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "F146",
+            "Event",
+            "From host (px)",
+            "From neighbor (px)",
+            "68% bootstrap radius (px)",
+            "Negative bootstrap fits / 200",
+            "Closer to injected source / 200",
+            "Correct single fits / 10",
+        ],
+    )
+
+
+def figure_dazzle(signature, data):
+    import matplotlib.pyplot as plt
+    from matplotlib import patheffects
+
+    j = signature["close_blend"]
+    offset = sum(signature["blends"][:j])
+    rows = data["localization"][2 * offset : 2 * offset + 2]
+    limit = np.nanpercentile(np.abs([r["mean"] for r in rows]), 99)
+    fig, axes = plt.subplots(1, 2, figsize=(8, 4), layout="constrained")
+    for ax, row in zip(axes, rows, strict=True):
+        origin = np.asarray(row["origin"])
+        image = np.asarray(row["mean"]).T
+        x0, y0 = origin - 0.5
+        pic = ax.imshow(
+            image,
+            origin="lower",
+            vmin=-limit,
+            vmax=limit,
+            cmap="RdBu_r",
+            extent=(x0, x0 + image.shape[1], y0, y0 + image.shape[0]),
+        )
+        marks(ax, row["host"], row["neighbor"])
+        xy = row["center"]["position"]
+        (fit,) = ax.plot(*xy, "x", color="black", ms=7, label="Fit")
+        fit.set_path_effects([patheffects.withStroke(linewidth=2.5, foreground="white")])
+        ax.set(
+            title=row["event"],
+            xlabel="Reference x (pixels)",
+            ylabel="Reference y (pixels)",
+            xlim=(x0 + 5, x0 + 16),
+            ylim=(y0 + 5, y0 + 16),
+        )
+    axes[0].legend(loc="upper left", fontsize=8)
+    fig.colorbar(pic, ax=axes, label="Difference (DN/s)", shrink=0.7)
+    fig.suptitle(f"LMC F146 {signature['f146'][j]:.2f}")
+    figure_path(fig, "4_dazzle_positions")
+
+
+def summary(signature, baseline, crowd, dazzle):
+    import matplotlib.pyplot as plt
+
+    fits = dict(baseline, CrowdPhot=crowd["fit"], Dazzle=dazzle["fit"])
+    j = signature["close_blend"]
+    events = {
+        name: np.asarray(exposures) - 1 for name, exposures in signature["event_exposures"].items()
+    }
+    fig, axes = plt.subplots(4, 1, figsize=(10, 8), sharex=True, sharey=True, layout="constrained")
+    for ax, (method, curves) in zip(axes, fits.items(), strict=True):
+        light_curve(ax, [np.asarray(v)[:, j] for v in curves], events)
+        ax.set_title(method, loc="left", fontsize=10)
+    axes[0].legend(ncol=4, fontsize=8)
+    axes[-1].set_xlabel("Exposure")
+    fig.supylabel("Flux (% of normal)")
+    fig.suptitle(f"LMC F146 {signature['f146'][j]:.2f}")
+    figure_path(fig, "5_method_comparison")
+    blends = np.asarray(signature["blends"])
+    labels = np.where(blends, [f"{m:.2f}" for m in signature["f146"]], "Unblended median")
+    return (
+        measure(fits, SimpleNamespace(blends=blends, event=events), labels)
+        .groupby(["Method", "F146"], sort=False)
+        .median()
+        .reset_index()
+    )
 
 
 def dumo_section(run, trial, *, full=False):

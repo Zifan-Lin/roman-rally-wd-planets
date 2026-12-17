@@ -80,3 +80,33 @@ The notebook stores these results in `cache/`.
 - `lmc_planet_examples.npz` contains the three illustrative seasons and their best fits.
 
 The notebook saves twelve figures under `figures/`.
+
+## Testing public tools
+
+[Open Public Tools for Finding Transits in Crowded Roman Images](public_roman_tools.ipynb).
+The same injected transits test aperture photometry, our PSF fit, CrowdPhot and Dazzle on
+the 216 F146 cutouts. A separate 24-exposure test checks the Roman dumo correction.
+Run from this directory. The included results reproduce the five figures without
+requiring Julia or the input caches. Their labels and measurements come from the
+tested LMC run. For fresh results, use the completed caches from the first two notebooks.
+The notebook checks that the light curves use the same inputs, hosts and event exposures.
+
+To make fresh results, install the two pinned tools and run the known-answer tests before
+using the cutouts.
+
+```bash
+bash install_tools.sh
+python -m pytest -q test_roman_tools.py
+```
+
+The installer puts Julia, the CrowdPhot package and the Dazzle checkout in
+`cache/tools/`. Use the Nexus Python environment or a disposable local environment with
+the earlier notebooks' packages. Use an environment that matches the finished caches
+to avoid numerical differences in their cache keys. Set `rebuild_tools = True` to rerun
+both tools with the current inputs. On the Nexus, set `full_dumo = True` to use all 216
+exposures in the dumo test.
+
+After installation, the measured steps on the test Mac took about 1½ minutes for the
+baseline, 6 minutes for the 24 dumo reads and fits, 6½ minutes for the four CrowdPhot
+fits, and 1½ minutes for Dazzle. The saved results take seconds to load once the
+original caches are available. Full-series dumo timings on Nexus are pending.

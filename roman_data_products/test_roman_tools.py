@@ -94,6 +94,19 @@ def test_crowdphot(scene):
     check_flux(s, flux, err)
 
 
+def test_dazzle(scene):
+    s = scene
+    flux, err, _ = tools.dazzle_run(
+        s["ex"],
+        s["sci"],
+        s["psf"],
+        s["xy"],
+        s["mjd"],
+        "synthetic-dazzle",
+    )
+    check_flux(s, flux, err, difference=True)
+
+
 def test_uniform_delta():
     from roman_products import SATURATED
 
