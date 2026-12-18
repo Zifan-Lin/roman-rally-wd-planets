@@ -32,7 +32,7 @@ You can start with any of the three Rally notebooks. Notebook 1 is the main plan
 |---|---|
 | [From Roman Data Products to Reliable Stellar Light Curves](roman_data_products/explore_roman_products.ipynb) | Explore Roman data products, build a white dwarf light curve from 216 exposures, and test photometry on nine control stars. |
 | [Finding the Faint Stars That Roman's Catalogs Miss](roman_data_products/find_faint_stars.ipynb) | Stack 216 exposures of the Large Magellanic Cloud to find faint stars and measure their light curves. Compare blending with a real bulge field and test transit recovery in a simulated bulge survey season. |
-| [Public Tools for Finding Transits in Crowded Roman Images](roman_data_products/public_roman_tools.ipynb) | Compare CrowdPhot and Dazzle on the same injected transits and use dumo to check apparent dips near flagged pixels. |
+| [Public Tools for Finding Transits in Crowded Roman Images](roman_data_products/public_roman_tools.ipynb) | Compare aperture photometry, our PSF fit, CrowdPhot and Dazzle on the same injected transits. Check the Roman dumo correction in a separate 24-exposure test. |
 
 On the Nexus, run the tutorials from `roman_data_products/` in the order shown. Use a
 medium Nexus server when rebuilding the faint-star caches. The public-tools tutorial can
