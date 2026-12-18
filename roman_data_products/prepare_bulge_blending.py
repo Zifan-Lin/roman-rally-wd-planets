@@ -173,13 +173,13 @@ def read_cutout(archive, stem, origin):
     return result
 
 
-def exposure_table(field):
+def exposure_table():
     rows = pd.read_csv(fs.HERE / "bulge_field_exposures.csv")
-    return rows[rows.field.eq(field)].sort_values("start_time", ignore_index=True)
+    return rows[rows.field.eq("bulge")].sort_values("start_time", ignore_index=True)
 
 
 def check_bulge_reader(archive):
-    stem = exposure_table("bulge").stem.iloc[0]
+    stem = exposure_table().stem.iloc[0]
     rows = read_catalog(archive, stem)
     origin = cutout_origin(rows, BULGE_CENTER)
     cutout = read_cutout(archive, stem, origin)
@@ -209,13 +209,13 @@ def _retry_read(reader, *args):
             time.sleep(2**attempt)
 
 
-def prepare_field(archive, field, *, pixel=None):
+def prepare_bulge(archive):
     """Resume completed cutouts and write the input pair used by load_exposures."""
-    settings = fs.FIELDS[field]
+    settings = fs.FIELDS["bulge"]
     stamps, rows_path = (fs.CACHE / settings[key] for key in ("stamps", "rows"))
     if stamps.exists() and rows_path.exists():
         return
-    exposures = exposure_table(field)
+    exposures = exposure_table()
     parts = stamps.with_suffix(".parts")
     parts.mkdir(exist_ok=True)
 
@@ -228,7 +228,7 @@ def prepare_field(archive, field, *, pixel=None):
             origin = cached_rows[["x0", "y0"]].iloc[0].to_numpy(dtype=int)
         else:
             rows = _retry_read(read_catalog, archive, part.stem)
-            origin = cutout_origin(rows, center)
+            origin = cutout_origin(rows, BULGE_CENTER)
             cached_rows = _catalog_for_cutout(rows, part.stem, part.start_time, origin)
             with fs._atomic_output(row_file) as temporary:
                 cached_rows.assign(x0=origin[0], y0=origin[1]).to_parquet(temporary, index=False)
@@ -238,27 +238,14 @@ def prepare_field(archive, field, *, pixel=None):
                 np.savez_compressed(temporary, **arrays)
         return stamp_file, row_file
 
-    if pixel is None:
-        center = BULGE_CENTER
-    else:
-        middle = exposures.stem.iloc[len(exposures) // 2]
-        pointing = parts / "center.csv"
-        if pointing.exists():
-            center = tuple(pd.read_csv(pointing).loc[0, ["ra", "dec"]])
-        else:
-            rows = _retry_read(read_catalog, archive, middle)
-            nearest = np.hypot(rows.x_psf - pixel, rows.y_psf - pixel).idxmin()
-            center = tuple(rows.loc[nearest, ["ra_psf", "dec_psf"]])
-            with fs._atomic_output(pointing) as temporary:
-                pd.DataFrame([center], columns=["ra", "dec"]).to_csv(temporary, index=False)
-    print(f"{field} center {center}.", flush=True)
+    print(f"Bulge center {BULGE_CENTER}.", flush=True)
     with ThreadPoolExecutor(6) as pool:
         completed = []
         for files in pool.map(prepare, exposures.itertuples(index=False)):
             completed.append(files)
             if len(completed) % 5 == 0:
                 print(
-                    f"{field}: {len(completed)}/{len(exposures)} cutouts, "
+                    f"Bulge: {len(completed)}/{len(exposures)} cutouts, "
                     f"{archive.read:,} archive bytes read",
                     flush=True,
                 )
@@ -324,7 +311,8 @@ def star_counts(field, stars, found, injected, twice):
     return counts.set_index("F146 lower edge")
 
 
-def measure(field, *, forecast_counts=None):
+def measure_bulge(*, forecast_counts=None):
+    field = "bulge"
     started = time.monotonic()
     ex = fs.load_exposures(field)
     stack = fs.deep_image(field, ex)
@@ -348,31 +336,7 @@ def measure(field, *, forecast_counts=None):
     print(f"{field} p16/p50/p84: {np.percentile(values, fs.BLENDING_PERCENTILES)}")
     print(f"{field} ceiling median: {np.median(upper):.5f}")
     print(f"{field} measurement runtime: {time.monotonic() - started:.1f} s", flush=True)
-    samples = pd.DataFrame({"field": field, "neighbor_light": light, "light_ceiling": ceiling})
-    quality = counts.loc[19]
-    bright = found["bright"].mean()
-    usable = bright <= 0.4 and quality.recovered >= 0.5 and quality["even/odd"] >= 0.8
-    return samples, bright, usable
-
-
-def galactic_center_measurement(archive, options):
-    field = "galactic_center"
-    settings = fs.FIELDS[field]
-    prepare_field(archive, field, pixel=1500)
-    samples, bright, usable = measure(field, forecast_counts=options)
-    if bright > 0.4:
-        print("Bright areas exceed 40%; measuring the single alternate position.", flush=True)
-        original = {key: settings[key] for key in ("stamps", "rows")}
-        settings.update(
-            stamps="galactic_center_retry_stamps.npz", rows="galactic_center_retry_rows.parquet"
-        )
-        try:
-            prepare_field(archive, field, pixel=2500)
-            samples, _, usable = measure(field, forecast_counts=options)
-        finally:
-            settings.update(original)
-    print(f"Galactic Center field usable for the notebook: {usable}")
-    return samples
+    return pd.DataFrame({"field": field, "neighbor_light": light, "light_ceiling": ceiling})
 
 
 def main():
@@ -380,7 +344,6 @@ def main():
     parser.add_argument(
         "--check-bulge-reader", action="store_true", help="Compare one archive exposure"
     )
-    parser.add_argument("--field", choices=("bulge", "galactic_center"), help="Measure one field")
     parser.add_argument("--predicted-star-counts", help="Optional comparison density CSV")
     parser.add_argument("--output", default=fs.HERE / "measured_blending.csv")
     args = parser.parse_args()
@@ -395,17 +358,8 @@ def main():
         if not (fs.CACHE / fs.FIELDS["lmc"]["psf"]).exists():
             parser.error("The in-focus PSF from the LMC notebook must be in cache/")
         output = Path(args.output)
-        measurements = []
-        if args.field != "galactic_center":
-            prepare_field(archive, "bulge")
-            samples, _, _ = measure("bulge", forecast_counts=options)
-            measurements.append(samples)
-        if args.field != "bulge":
-            measurements.append(galactic_center_measurement(archive, options))
-        measured = pd.concat(measurements, ignore_index=True)
-        if args.field and output.exists():
-            previous = pd.read_csv(output)
-            measured = pd.concat([previous[~previous.field.eq(args.field)], measured])
+        prepare_bulge(archive)
+        measured = measure_bulge(forecast_counts=options)
         with fs._atomic_output(output) as temporary:
             measured.to_csv(temporary, index=False, float_format="%.4g")
     finally:

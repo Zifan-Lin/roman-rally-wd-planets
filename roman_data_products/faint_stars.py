@@ -95,13 +95,6 @@ FIELDS = {
         "prepare_inputs": False,
     },
 }
-FIELDS["galactic_center"] = dict(
-    FIELDS["bulge"],
-    stamps="galactic_center_stamps.npz",
-    rows="galactic_center_rows.parquet",
-    observation_date="2026-09-29",
-    injected_mags=(16, 24),
-)
 LIMITS = (50, 20, 10, 7, 5, 5)  # detection limits of the successive rounds, in sigma
 ANGLES = 2880  # rays around each halo source
 RAY = 12  # half-length of the running median along a ray (px)
@@ -1506,7 +1499,7 @@ def _forecast_percentiles(histogram):
 def blending_table(measured, forecast):
     """Summarize measured draws and forecast histograms from the plotted fields."""
     rows = []
-    names = {"lmc": "LMC", "bulge": "Bulge", "galactic_center": "Galactic Center"}
+    names = {"lmc": "LMC", "bulge": "Bulge"}
     for field, name in names.items():
         if field in measured:
             values = np.percentile(measured[field], BLENDING_PERCENTILES)
@@ -1522,52 +1515,39 @@ def blending_table(measured, forecast):
 
 def plot_blending(measured, forecast):
     """Compare measured and forecast blending on the forecast's shared bins."""
-    titles = {"bulge": "Bulge fields", "galactic_center": "Galactic Center field"}
-    fields = [field for field in titles if field in forecast]
-    fig, axes = plt.subplots(
-        1,
-        len(fields),
-        figsize=(6.5 * len(fields), 4.9),
-        sharex=True,
-        sharey=True,
-        layout="constrained",
-        squeeze=False,
-    )
+    fig, ax = plt.subplots(figsize=(6.5, 4.9), layout="constrained")
     colors = ("#808080", "#257de0", "#f47230")
     labels = ("Forecast", "Survey field, measured", "LMC field, measured")
-    peak = 0
+    model = forecast["bulge"]
+    bins = np.r_[model.ratio_low.to_numpy(), model.ratio_high.iloc[-1]]
+    samples = (measured["bulge"], measured["lmc"])
+    histograms = [model.percent.to_numpy()] + [
+        100 * np.histogram(sample, bins)[0] / len(sample) for sample in samples
+    ]
+    quantiles = [_forecast_percentiles(model)] + [
+        np.percentile(sample, BLENDING_PERCENTILES) for sample in samples
+    ]
     handles = []
-    for field, ax in zip(fields, axes[0], strict=True):
-        model = forecast[field]
-        bins = np.r_[model.ratio_low.to_numpy(), model.ratio_high.iloc[-1]]
-        observed, lmc = measured[field], measured["lmc"]
-        histograms = [model.percent.to_numpy()] + [
-            100 * np.histogram(sample, bins)[0] / len(sample) for sample in (observed, lmc)
-        ]
-        quantiles = [_forecast_percentiles(model)] + [
-            np.percentile(sample, BLENDING_PERCENTILES) for sample in (observed, lmc)
-        ]
-        handles = []
-        for i, (hist, color) in enumerate(zip(histograms, colors, strict=True)):
-            handles.append(
-                ax.stairs(
-                    hist, bins, color=color, fill=i == 0, alpha=0.4 if i == 0 else 1, linewidth=1.8
-                )
+    for i, (hist, color) in enumerate(zip(histograms, colors, strict=True)):
+        handles.append(
+            ax.stairs(
+                hist, bins, color=color, fill=i == 0, alpha=0.4 if i == 0 else 1, linewidth=1.8
             )
-            peak = max(peak, hist.max())
-        for i, (p, color) in enumerate(zip(quantiles, colors, strict=True)):
-            y = 0.79 + 0.07 * i
-            transform = ax.get_xaxis_transform()
-            ax.plot(p[[0, 2]], [y, y], color=color, linewidth=1.4, transform=transform)
-            ax.plot(p, [y] * 3, "o", color=color, markersize=4, transform=transform)
-        ax.set(
-            title=titles[field],
-            xscale="log",
-            xlim=(0.1, 5000),
-            xlabel="Neighbors' light ÷ white dwarf's light",
         )
-        ax.spines[["top", "right"]].set_visible(False)
-    axes[0, 0].set(ylim=(0, peak / 0.73), ylabel="Share of white dwarf positions (% per bin)")
+    for i, (p, color) in enumerate(zip(quantiles, colors, strict=True)):
+        y = 0.79 + 0.07 * i
+        transform = ax.get_xaxis_transform()
+        ax.plot(p[[0, 2]], [y, y], color=color, linewidth=1.4, transform=transform)
+        ax.plot(p, [y] * 3, "o", color=color, markersize=4, transform=transform)
+    ax.set(
+        title="Bulge fields",
+        xscale="log",
+        xlim=(0.1, 5000),
+        ylim=(0, max(hist.max() for hist in histograms) / 0.73),
+        xlabel="Neighbors' light ÷ white dwarf's light",
+        ylabel="Share of white dwarf positions (% per bin)",
+    )
+    ax.spines[["top", "right"]].set_visible(False)
     fig.legend(handles, labels, loc="outside lower center", ncols=3)
     rp.FIGURES.mkdir(exist_ok=True)
     rp.save(fig, "9_blending")
