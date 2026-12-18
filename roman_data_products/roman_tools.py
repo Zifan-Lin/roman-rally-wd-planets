@@ -11,13 +11,12 @@ from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
+import faint_stars as fs
 import numpy as np
 import pandas as pd
+import roman_products as rp
 from astropy.io import fits
 from astropy.wcs import WCS
-
-import faint_stars as fs
-import roman_products as rp
 
 SOURCE = Path(__file__).resolve().parent
 CACHE = Path("cache")
@@ -1277,7 +1276,7 @@ def summary(signature, baseline, crowd, dazzle):
     fig.suptitle(f"LMC F146 {signature['f146'][j]:.2f}")
     figure_path(fig, "5_method_comparison")
     blends = np.asarray(signature["blends"])
-    labels = np.where(blends, [f"{m:.2f}" for m in signature["f146"]], "Unblended median")
+    labels = np.where(blends, [f"{m:.2f}" for m in signature["f146"]], "Separated median")
     return (
         measure(fits, SimpleNamespace(blends=blends, event=events), labels)
         .groupby(["Method", "F146"], sort=False)
