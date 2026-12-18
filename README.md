@@ -9,9 +9,10 @@ A planet passing in front of one can hide most or all of its light, but only for
 minutes. The Nancy Grace Roman Space Telescope's survey of the Galactic bulge will watch
 thousands of white dwarfs for these dips.
 
-The three Roman Rally notebooks (December 2026) use real Roman data from the telescope's
-first months. Each one gives you a scoring machine and a deliberately weak starting
-solution. Your job is to write a better one.
+This repository contains three independent Roman Rally challenge notebooks (December 2026)
+and three guided tutorials for the Roman Research Nexus. The Rally notebooks use real
+Roman data from the telescope's first months. Each gives you a starting solution to
+improve and a scoring cell to test it.
 
 ## The notebooks
 
@@ -30,11 +31,16 @@ You can start with any of the three Rally notebooks. Notebook 1 is the main plan
 | Notebook | What you do |
 |---|---|
 | [From Roman Data Products to Reliable Stellar Light Curves](roman_data_products/explore_roman_products.ipynb) | Explore Roman data products, build a white dwarf light curve from 216 exposures, and test photometry on nine control stars. |
-| [Finding the Faint Stars That Roman's Catalogs Miss](roman_data_products/find_faint_stars.ipynb) | Stack 216 exposures of the Large Magellanic Cloud to find faint stars, measure their light curves, and test planet transit recovery in a simulated bulge survey season. |
-| [Public Tools for Finding Transits in Crowded Roman Images](roman_data_products/public_roman_tools.ipynb) | Test dumo, CrowdPhot and Dazzle on the same single-exposure transits. Use the saved results or [install and rebuild](roman_data_products/README.md#testing-public-tools) in about 16 minutes on the test Mac. |
+| [Finding the Faint Stars That Roman's Catalogs Miss](roman_data_products/find_faint_stars.ipynb) | Stack 216 exposures of the Large Magellanic Cloud to find faint stars and measure their light curves. Compare blending with a real bulge field and test transit recovery in a simulated bulge survey season. |
+| [Public Tools for Finding Transits in Crowded Roman Images](roman_data_products/public_roman_tools.ipynb) | Compare CrowdPhot and Dazzle on the same injected transits and use dumo to check apparent dips near flagged pixels. |
 
-The [tutorial setup guide](roman_data_products/README.md) covers running the notebooks and
-preparing the control-star data.
+On the Nexus, run the tutorials from `roman_data_products/` in the order shown. Use a
+medium Nexus server when rebuilding the faint-star caches. The public-tools tutorial can
+reproduce its figures from the saved results without Julia or the input caches. To
+rerun the tools, build the caches from the first two tutorials and follow the
+[installation and rebuild steps](roman_data_products/README.md#testing-public-tools).
+The [tutorial setup guide](roman_data_products/README.md) also covers preparing the
+control-star data and gives timings by step.
 
 ## Getting started
 
@@ -54,11 +60,12 @@ If you use conda, `conda install numpy pandas matplotlib astropy jupyterlab` wor
 
 **On the Roman Research Nexus**
 
-Log in, open a terminal, and run the `git clone` line above. Then open the Rally notebooks from
-the file browser. If a package is missing, run `pip install -r requirements.txt` in the
-terminal. Notebook 3 has one extra cell
-that reads a full Roman exposure straight from the public archive; it runs only on the
-Nexus. Elsewhere, skip it.
+Log in, open a terminal, and run the `git clone` and `cd` lines above. In the file browser,
+open the Rally notebooks from the repository root or the guided tutorials from
+`roman_data_products/`. If a Rally notebook is missing a package, run
+`pip install -r requirements.txt` in the terminal from the repository root. Notebook 3 has
+one extra cell that reads a full Roman exposure straight from the public archive. It runs
+only on the Nexus. Elsewhere, skip it.
 
 Keep the `rally_data` folder next to the Rally notebooks so they can read their data.
 
