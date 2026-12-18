@@ -120,7 +120,7 @@ def season(task):
 
 
 def noise_levels(light_curves, stars, injected, picks):
-    """Relative noise of each sample star, and of three bulge cases scaled from the unblended ones."""
+    """Sample-star noise and three bulge cases scaled from the separated stars."""
     flux = np.where(light_curves["lost"] <= fs.LOST_LIMIT, light_curves["flux"], np.nan)
     levels, pooled = [], []
     good = injected[injected.found & ~injected.bright_area]
@@ -208,9 +208,14 @@ def plot_recovery(trials):
     ):
         for r, color in zip(RADII, COLORS, strict=True):
             v = d[d.radius == r].sort_values("scatter")
+            solid = v
+            if len(v) > 1 and v.scatter.iat[-1] == BULGE[-1][1]:
+                gap = v.tail(2)
+                solid = v.iloc[:-1]
+                a.plot(100 * gap.scatter, 100 * gap[c], "--", c=color, lw=1.5)
             a.plot(
-                100 * v.scatter,
-                100 * v[c],
+                100 * solid.scatter,
+                100 * solid[c],
                 "-",
                 c=color,
                 lw=1.5,
@@ -230,8 +235,11 @@ def plot_recovery(trials):
         a.minorticks_off()
     ax[0].plot([], [], "ko", label="LMC sample stars")
     ax[0].plot([], [], "o", mfc="white", mec="k", label="Bulge noise levels")
+    ax[0].plot([], [], "k--", label="No trials in between")
     ax[0].set_ylabel("Share of injected planets (%)")
-    ax[0].legend(loc="lower left")
+    fig.legend(
+        *ax[0].get_legend_handles_labels(), loc="outside lower center", ncols=4, frameon=False
+    )
     rp.save(fig, "13_planet_recovery")
 
 
@@ -406,6 +414,7 @@ def plot_all_trials(trials):
     )
     ticks = [norm.vmin, 5, 10, 20, norm.vmax]
     colorbar.set_ticks(ticks, labels=[f"{v:g}" for v in ticks])
+    colorbar.minorticks_off()
     fig.legend(
         handles=[
             Line2D([], [], marker="o", c="0.25", ls="none", label=RESULTS[0][0]),
