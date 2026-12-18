@@ -81,11 +81,11 @@ The notebook stores these results in `cache/`.
 
 The notebook saves thirteen figures under `figures/`. Figure 9 compares the neighbors'
 light with a white dwarf's own light in a 0.22″ radius aperture. The notebook samples
-random positions in the LMC stack. It reads the measurements of the survey fields
+random positions in the LMC stack. It reads the measurements of one bulge survey field
 from `measured_blending.csv`.
 
-- `bulge_field_exposures.csv` lists the public Roman commissioning exposures in
-  program 1054 on 29–30 September 2026. Each field has 35 F146 exposures on WFI13.
+- `bulge_field_exposures.csv` lists 35 F146 exposures of one bulge survey field on WFI13.
+  Roman took them during commissioning in program 1054 on 29–30 September 2026.
 - `predicted_blending.csv` and `predicted_blending_summary.csv` give the forecast
   distributions, percentiles and typical white dwarf colors from Lin & Daylan
   (revised version, in review).
@@ -93,19 +93,15 @@ from `measured_blending.csv`.
   distribution used to turn nearby light into ratios.
 - `measured_blending.csv` gives the neighbors' light from detected stars and the
   ceiling estimated from the median cutout. Both are in DN/s in the same aperture.
-  The Galactic Center measurements are provided for inspection. The notebook
-  omits that field because its detections fell below the repeatability requirement
-  at F146 19–20. A missing ceiling means the median image lacked usable pixels in
-  that aperture.
+  A missing ceiling means the median image lacked usable pixels in that aperture.
 
-Run `python prepare_bulge_blending.py` from this folder to rebuild the survey-field
+Run `python prepare_bulge_blending.py` from this folder to rebuild the bulge
 measurements. The script uses the LMC notebook's in-focus PSF in `cache/`, reads
 catalog columns and compressed cutout ranges from the public Roman archive, and
-reuses complete cutouts and matching searches. The timed run used existing bulge
-cutouts. Their star search and injection checks took about eight minutes on a Mac.
-The Galactic Center run took about twelve minutes including archive reads.
-The script caps archive reads at 1 GB. A fresh download of both fields is unlikely
-to fit within that cap, so use the existing bulge cutouts when available.
+reuses complete cutouts and matching searches. The star search and injection checks
+took about eight minutes on a Mac with the cutouts already in place.
+The script caps archive reads at 1 GB. A fresh run reads an estimated 670 MB,
+based on the first three exposures.
 
 ## Testing public tools
 
