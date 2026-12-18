@@ -1304,7 +1304,7 @@ def outside_bright_areas(stars):
     return ~stars.bright_area & ~stars.saturated & stars.point_like
 
 
-def unblended_stars(stars):
+def separated_stars(stars):
     return stars.clean & (stars.own_light > 0.7) & (stars.nearest > 2)
 
 
@@ -1371,15 +1371,15 @@ def recovery_table(field, ex, found, injected, stars, bins):
 
 def noise_table(stars, bins):
     rows = []
-    unblended = unblended_stars(stars)
+    separated = separated_stars(stars)
     for lo, hi in bins:
         q = stars.mag.between(lo, hi)
         rows.append(
             (
                 f"{lo:.1f}–{hi:.1f}",
-                100 * stars.scatter[q & stars.clean].median(),
-                100 * stars.scatter[q & unblended].median(),
-                100 * stars.expected[q & unblended].median(),
+                float(100 * stars.scatter[q & stars.clean].median()),
+                float(100 * stars.scatter[q & separated].median()),
+                float(100 * stars.expected[q & separated].median()),
             )
         )
     return pd.DataFrame(
@@ -1387,8 +1387,8 @@ def noise_table(stars, bins):
         columns=(
             "F146",
             "Scatter, all stars (% of the star's flux)",
-            "Scatter, unblended stars (% of the star's flux)",
-            "Expected, unblended stars (% of the star's flux)",
+            "Scatter, separated stars (% of the star's flux)",
+            "Expected, separated stars (% of the star's flux)",
         ),
     )
 
@@ -2001,17 +2001,17 @@ def plot_light_curve_noise(field, stars, predicted, picks):
         2, 1, figsize=(10, 8), sharex=True, height_ratios=(2.2, 1), layout="constrained"
     )
     s = stars.clean
-    unblended = unblended_stars(stars)
+    separated = separated_stars(stars)
     lo, hi = FIELDS[field]["injected_mags"]
     edges = np.arange(lo - 2, hi - 1.24, 0.25)
-    bins = [stars[unblended & stars.mag.between(m, m + 0.25)] for m in edges]
+    bins = [stars[separated & stars.mag.between(m, m + 0.25)] for m in edges]
     ax[0].plot(stars.mag[s], 100 * stars.scatter[s], ".", ms=2, c="0.75", label="All usable stars")
     ax[0].plot(
         edges + 0.125,
         [100 * v.scatter.median() for v in bins],
         c=BLUE,
         lw=2,
-        label="Unblended stars, median",
+        label="Separated stars, median",
     )
     ax[0].plot(
         edges + 0.125,
@@ -2022,7 +2022,7 @@ def plot_light_curve_noise(field, stars, predicted, picks):
         label="Expected from the pixel errors",
     )
     for mask, marker, color, legend_text in (
-        (~picks.blended, "o", ORANGE, "Unblended sample stars"),
+        (~picks.blended, "o", ORANGE, "Separated sample stars"),
         (picks.blended, "D", GREEN, "Blended sample stars"),
     ):
         ax[0].plot(
@@ -2093,7 +2093,7 @@ def plot_white_dwarf_like_light_curves(field, ex, st, picks, curves):
     _, hours = _exposure_times(field, ex)
     fig = plt.figure(figsize=(13, 15.5), layout="constrained")
     groups = (
-        ("Unblended", picks[~picks.blended], BLUE, ORANGE),
+        ("Separated", picks[~picks.blended], BLUE, ORANGE),
         ("Blended", picks[picks.blended], GREEN, GREEN),
     )
     heights = [size for _, group, _, _ in groups for size in (0.28, *([1] * len(group)))]

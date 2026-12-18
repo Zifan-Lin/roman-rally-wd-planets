@@ -50,8 +50,8 @@ notebook keeps its original output filenames across section changes.
 [Open Finding the Faint Stars That Roman's Catalogs Miss](find_faint_stars.ipynb).
 The notebook stacks the 216 LMC exposures, subtracts the halos and diffraction spikes of
 saturated and bright off-image stars, and searches below the single-exposure catalog limit.
-Light curves from seven LMC sample stars supply the noise for a 70-day simulated bulge
-transit survey. The figures show which planets the season search recovers.
+Light curves from five separated LMC stars and two blends supply the noise for a 70-day
+simulated bulge transit survey. The figures show which planets the season search recovers.
 
 The magnitude panels show the Lin & Daylan (2026) sample through its limit of
 $J_{\mathrm{AB}} = 25.9$. The table's percentages refer to that sample. The color ranges
